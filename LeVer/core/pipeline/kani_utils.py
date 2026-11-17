@@ -324,6 +324,16 @@ def parse_kani_output(stdout: str, stderr: str, returncode: int) -> Dict[str, An
         if harness and verdict:
             harnesses[harness] = verdict.group(1)
 
+    # A failed unwinding assertion means the loop bound was too small: no verdict,
+    # not a counterexample.
+    for c in checks:
+        if c["status"] == "FAILURE" and _is_unwinding(c["name"], c["description"]):
+            c["status"] = "UNDETERMINED"
+    for h, v in list(harnesses.items()):
+        mine = [c for c in checks if c["harness"] == h]
+        if v == "FAILED" and mine and not any(c["status"] == "FAILURE" for c in mine):
+            harnesses[h] = "UNDETERMINED"
+
     # Kani prints one "VERIFICATION:- SUCCESSFUL|FAILED" line per harness.
     verdicts = _KANI_VERDICT_RE.findall(combined)
     passed_checks = [c["name"] for c in checks if c["status"] == "SUCCESS"]
@@ -390,6 +400,11 @@ def _harness_sections(combined: str) -> List[Tuple[str, str]]:
     ] or [("", combined)]
 
 
+def _is_unwinding(name: str, description: str) -> bool:
+    """True for Kani's "unwinding assertion" checks (loop bound too small)."""
+    return ".unwind." in (name or "") or (description or "").startswith("unwinding assertion")
+
+
 def _clean_description(desc: Optional[str]) -> str:
     """Drop the extra quote pair Kani prints around assert messages.
 
@@ -423,7 +438,8 @@ def _playback_block(combined: str, harness: str) -> Optional[str]:
 def _section_counterexample(harness: str, section: str, combined: str) -> Optional[Dict[str, Any]]:
     """Counterexample for one harness's output section, or None if none of its checks failed."""
     failing = next(
-        (m for m in _KANI_CHECK_RE.finditer(section) if m.group(3) == "FAILURE"),
+        (m for m in _KANI_CHECK_RE.finditer(section)
+         if m.group(3) == "FAILURE" and not _is_unwinding(m.group(2), _clean_description(m.group(4)))),
         None,
     )
     if failing is None:

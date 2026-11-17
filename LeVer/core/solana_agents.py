@@ -213,6 +213,10 @@ class KaniHarnessWriter(BaseAgent):
         "   differs from that PDA (e.g. `kani::assume(depositor.key != pda(&owner, bump))`).\n"
         "   Model every account constraint of the program (signer, mut, owner, seeds, has_one)\n"
         "   exactly; never add checks the program does not have.\n"
+        "9. Keep every harness fast and bounded: give #[kani::unwind(N)] with N above the\n"
+        "   longest loop it runs (at least 33 when comparing 32-byte keys), and keep\n"
+        "   symbolic strings, vectors and account lists small (at most 4 elements/bytes\n"
+        "   beyond what the property needs).\n"
     )
 
     #: LLM attempts (first try + retries) before falling back to fail-closed scaffolds.

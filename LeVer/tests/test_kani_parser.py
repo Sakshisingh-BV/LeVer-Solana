@@ -66,8 +66,11 @@ class TestParseKaniOutput(unittest.TestCase):
     def test_undetermined_is_not_success(self):
         result = parse_kani_output(_fixture("undetermined.txt"), "", 0)
         self.assertFalse(result["success"])
-        self.assertEqual(result["undetermined_checks"], ["check_loop.assertion.1"])
-        self.assertEqual(result["failed_checks"], ["check_loop.unwind.0"])
+        # A failed unwinding assertion means the loop bound was too small: no verdict,
+        # so it is undetermined, not a failure, and gives no counterexample.
+        self.assertEqual(result["undetermined_checks"], ["check_loop.unwind.0", "check_loop.assertion.1"])
+        self.assertEqual(result["failed_checks"], [])
+        self.assertEqual(result["counterexamples"], [])
 
     def test_empty_output(self):
         result = parse_kani_output("", "error: no such command: `kani`", 101)

@@ -35,6 +35,32 @@ DEFAULT_KANI_TIMEOUT = 300
 KANI_TIMEOUT_ENV = "KANI_TIMEOUT"
 #: Flags passed to every ``cargo kani`` run.
 KANI_ARGS = ("--output-format", "regular", "-Z", "concrete-playback", "--concrete-playback=print")
+#: Per-harness limit (seconds) used when the all-harness run times out.
+DEFAULT_KANI_HARNESS_TIMEOUT = 180
+#: Environment variable that overrides DEFAULT_KANI_HARNESS_TIMEOUT.
+KANI_HARNESS_TIMEOUT_ENV = "KANI_HARNESS_TIMEOUT"
+#: Loop bound for harnesses without their own #[kani::unwind]; $KANI_DEFAULT_UNWIND
+#: overrides it, and 0 turns it off. Without a bound a long loop can run until timeout.
+DEFAULT_KANI_UNWIND = 64
+
+
+def _kani_args() -> List[str]:
+    """KANI_ARGS plus ``--default-unwind N`` (N from $KANI_DEFAULT_UNWIND, else 64)."""
+    raw = os.getenv("KANI_DEFAULT_UNWIND", "").strip()
+    try:
+        unwind = int(raw) if raw else DEFAULT_KANI_UNWIND
+    except ValueError:
+        unwind = DEFAULT_KANI_UNWIND
+    return list(KANI_ARGS) + (["--default-unwind", str(unwind)] if unwind > 0 else [])
+
+
+def _harness_timeout() -> float:
+    raw = os.getenv(KANI_HARNESS_TIMEOUT_ENV, "").strip()
+    try:
+        value = float(raw) if raw else DEFAULT_KANI_HARNESS_TIMEOUT
+    except ValueError:
+        value = DEFAULT_KANI_HARNESS_TIMEOUT
+    return value if value > 0 else DEFAULT_KANI_HARNESS_TIMEOUT
 
 
 def kani_command(cli: str) -> List[str]:
@@ -164,9 +190,10 @@ class SolanaAdapter(TargetAdapter):
 
         crate_dir = write_kani_crate(os.path.join(workspace, "kani_workspace"), spec)
         limit = _resolve_timeout(timeout)
-        cmd = kani_command(solana_config.CARGO_KANI_CLI) + list(KANI_ARGS)
+        cmd = kani_command(solana_config.CARGO_KANI_CLI) + _kani_args()
 
         infra_message: Optional[str] = None
+        timed_out = False
         try:
             proc = subprocess.run(
                 cmd,
@@ -181,8 +208,15 @@ class SolanaAdapter(TargetAdapter):
             infra_message = "infra_error: cargo-kani not found"
         except subprocess.TimeoutExpired:
             infra_message = f"infra_error: kani timeout after {_fmt_seconds(limit)}s"
+            timed_out = True
 
-        if infra_message is not None:
+        names = _spec_harness_names(spec) if timed_out else []
+        # With one harness, running it again on its own would only repeat the same run.
+        per_harness = _run_per_harness(cmd, crate_dir, names) if len(names) > 1 else None
+        if per_harness is not None:
+            infra_message = None
+            result, messages = per_harness
+        elif infra_message is not None:
             result: Dict[str, Any] = {
                 "success": False,
                 "verified": 0,
@@ -228,6 +262,77 @@ class SolanaAdapter(TargetAdapter):
 
 
 # ── Kani result helpers ──────────────────────────────────────────────
+
+def _spec_harness_names(spec: str) -> List[str]:
+    """Names of the ``sol_XX_...`` harness functions in *spec*, in source order."""
+    import re
+    from core.pipeline.kani_utils import _mask_rust, harness_property_id
+
+    names: List[str] = []
+    for name in re.findall(r"\bfn\s+(sol_\d{2}_\w*)\s*\(", _mask_rust(spec or "")):
+        if harness_property_id(name) and name not in names:
+            names.append(name)
+    return names
+
+
+def _run_per_harness(cmd: List[str], crate_dir: str, names: List[str]):
+    """Run ``cargo kani --harness <name>`` once per harness, each with its own time limit.
+
+    Returns ``(result, messages)`` merged over all runs, or None when there are no
+    harness names or every run timed out (the caller keeps its infra_error then).
+    A harness that times out is recorded with verdict ``TIMEOUT``, so only its own
+    property becomes undetermined.
+    """
+    from core.pipeline.kani_utils import harness_property_id, parse_kani_output
+
+    if not names:
+        return None
+    limit = _harness_timeout()
+    merged: Dict[str, Any] = {
+        "success": True, "verified": 0, "failed": 0, "passed_checks": [], "failed_checks": [],
+        "undetermined_checks": [], "checks": [], "harnesses": {}, "errors": [], "counterexamples": [],
+    }
+    timeouts: List[str] = []
+    last_rc = 0
+    for name in names:
+        try:
+            proc = subprocess.run(
+                cmd + ["--harness", name], cwd=crate_dir, capture_output=True, text=True,
+                encoding="utf-8", errors="replace", timeout=limit,
+            )
+        except subprocess.TimeoutExpired:
+            timeouts.append(name)
+            merged["harnesses"][name] = "TIMEOUT"
+            merged["success"] = False
+            continue
+        part = parse_kani_output(proc.stdout or "", proc.stderr or "", proc.returncode)
+        last_rc = proc.returncode
+        for key in ("passed_checks", "failed_checks", "undetermined_checks", "checks",
+                    "errors", "counterexamples"):
+            merged[key].extend(part[key])
+        merged["harnesses"].update(part["harnesses"])
+        if not part["harnesses"]:
+            merged["harnesses"].setdefault(name, "UNKNOWN")
+        merged["success"] = merged["success"] and part["success"]
+    if len(timeouts) == len(names):
+        return None
+    merged["verified"] = len(merged["passed_checks"])
+    merged["failed"] = len(merged["failed_checks"])
+    merged["per_harness"] = True
+    merged["timeouts"] = timeouts
+
+    messages: List[str] = []
+    if not merged["success"]:
+        if any(c["status"] in ("FAILURE", "UNDETERMINED") for c in merged["checks"]):
+            messages = _kani_failure_messages(merged, last_rc)
+        messages += [
+            f"UNDETERMINED {harness_property_id(n) or 'UNKNOWN'} {n}: kani timeout after {_fmt_seconds(limit)}s"
+            for n in timeouts
+        ]
+        if not messages:
+            messages = [f"kani: verification did not succeed (exit code {last_rc}, no failing check parsed)"]
+    return merged, messages
+
 
 def _kani_failure_messages(result: Dict[str, Any], returncode: int) -> List[str]:
     """``"<SOL-XX> <harness>: <description> @ <location>"`` per failed check.

@@ -436,8 +436,8 @@ class SolanaResultMapper(ResultMapper):
         if _kani_no_verdict(kani):
             reason = "; ".join(_kani_run_messages(kani)) or "no failing check was reported"
             checks = [_check(name, "unknown",
-                             f"Kani did not produce a verdict ({reason}). The harness may not have compiled; "
-                             "no property was disproved.")]
+                             f"{passed}/{len(statuses)} properties proven; no verdict for the others ({reason}). "
+                             "No property was disproved.")]
         else:
             checks = [_check(name, _kani_status(kani.get("status")), detail)]
 
@@ -459,7 +459,7 @@ class SolanaResultMapper(ResultMapper):
             elif status == "failed":
                 detail = "Counterexample found: " + messages.get(pid, "see issues and Kani output.")
             elif _kani_no_verdict(kani):
-                detail = "Not checked: Kani did not run this harness."
+                detail = "No verdict: the harness did not compile, timed out or hit its loop bound."
             else:
                 detail = f"Kani reported '{props[pid]}'."
             checks.append(_check(label, status, detail))
@@ -484,8 +484,8 @@ class SolanaResultMapper(ResultMapper):
         if _kani_no_verdict(kani):
             reason = "; ".join(_kani_run_messages(kani)) or "no failing check was reported"
             return {"status": "unknown", "checks": checks,
-                    "detail": f"Kani did not produce a verdict ({reason}). No property was disproved; "
-                              "the harness most likely failed to compile."}
+                    "detail": f"Kani gave no verdict for some properties ({reason}). No property was "
+                              "disproved (compile error, timeout or loop bound too small)."}
         status = _kani_status(kani.get("status"))
         detail = {
             "passed": "All Kani harnesses verified. anchor build / anchor test are still pending (roadmap).",
@@ -530,8 +530,8 @@ class SolanaResultMapper(ResultMapper):
             issues.append({"id": "kani-no-verdict", "title": "Kani did not produce a verdict", "severity": "infrastructure",
                            "description": "; ".join(_kani_run_messages(kani)) or "Kani exited with an error but reported no failing check.",
                            "file": KANI_LIB_PATH,
-                           "suggestion": "Compile the harness (cargo kani in kani_workspace) to see the error; "
-                                         "a truncated or invalid lib.rs is the usual cause."})
+                           "suggestion": "Run cargo kani in kani_workspace to see why: a compile error, a "
+                                         "timeout, or a #[kani::unwind] loop bound that is too small."})
         surface = (kani or {}).get("unverified_surface") or []
         if surface:
             issues.append({"id": "kani-unverified", "title": "Properties without a Kani harness", "severity": "coverage",

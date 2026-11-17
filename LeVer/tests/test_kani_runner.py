@@ -24,7 +24,8 @@ from core.pipeline.kani_utils import parse_kani_output
 RECORDED = os.path.join(os.path.dirname(__file__), "fixtures", "kani", "recorded")
 
 SPEC = "#[cfg(kani)]\n#[kani::proof]\nfn sol_07_checked_ok() {}\n"
-FLAGS = ["--output-format", "regular", "-Z", "concrete-playback", "--concrete-playback=print"]
+FLAGS = ["--output-format", "regular", "-Z", "concrete-playback", "--concrete-playback=print",
+         "--default-unwind", "64"]
 EMPTY_PARSE = {
     "success": False,
     "verified": 0,
