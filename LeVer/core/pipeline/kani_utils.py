@@ -352,6 +352,21 @@ def parse_kani_output(stdout: str, stderr: str, returncode: int) -> Dict[str, An
         if v == "FAILED" and mine and not any(c["status"] == "FAILURE" for c in mine):
             harnesses[h] = "UNDETERMINED"
 
+    # Vacuity: Kani reports SUCCESSFUL even when no input reaches a harness's checks.
+    # A harness whose cover is unreachable/unsatisfiable, or whose own assertions are
+    # all unreachable, proved nothing.
+    vacuous: List[str] = []
+    for h, v in list(harnesses.items()):
+        mine = [c for c in checks if c["harness"] == h and c["name"].startswith(h + ".")]
+        covers = [c for c in mine if ".cover." in c["name"]]
+        asserts = [c for c in mine if ".assertion." in c["name"]]
+        if v == "SUCCESSFUL" and (
+            any(c["status"] in ("UNREACHABLE", "UNSATISFIABLE") for c in covers)
+            or (asserts and all(c["status"] == "UNREACHABLE" for c in asserts))
+        ):
+            harnesses[h] = "VACUOUS"
+            vacuous.append(h)
+
     # Kani prints one "VERIFICATION:- SUCCESSFUL|FAILED" line per harness.
     verdicts = _KANI_VERDICT_RE.findall(combined)
     passed_checks = [c["name"] for c in checks if c["status"] == "SUCCESS"]
@@ -363,6 +378,7 @@ def parse_kani_output(stdout: str, stderr: str, returncode: int) -> Dict[str, An
         and "FAILED" not in verdicts
         and not failed_checks
         and not undetermined_checks
+        and not vacuous
     )
 
     return {
@@ -376,6 +392,7 @@ def parse_kani_output(stdout: str, stderr: str, returncode: int) -> Dict[str, An
         "harnesses": harnesses,
         "errors": [] if success else [combined[-2000:]],
         "counterexamples": counterexamples,
+        **({"vacuous": vacuous} if vacuous else {}),
     }
 
 

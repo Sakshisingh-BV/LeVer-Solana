@@ -312,6 +312,8 @@ def _run_per_harness(cmd: List[str], crate_dir: str, names: List[str]):
                     "errors", "counterexamples"):
             merged[key].extend(part[key])
         merged["harnesses"].update(part["harnesses"])
+        if part.get("vacuous"):
+            merged.setdefault("vacuous", []).extend(part["vacuous"])
         if not part["harnesses"]:
             merged["harnesses"].setdefault(name, "UNKNOWN")
         merged["success"] = merged["success"] and part["success"]
@@ -324,7 +326,7 @@ def _run_per_harness(cmd: List[str], crate_dir: str, names: List[str]):
 
     messages: List[str] = []
     if not merged["success"]:
-        if any(c["status"] in ("FAILURE", "UNDETERMINED") for c in merged["checks"]):
+        if merged.get("vacuous") or any(c["status"] in ("FAILURE", "UNDETERMINED") for c in merged["checks"]):
             messages = _kani_failure_messages(merged, last_rc)
         messages += [
             f"UNDETERMINED {harness_property_id(n) or 'UNKNOWN'} {n}: kani timeout after {_fmt_seconds(limit)}s"
@@ -349,8 +351,13 @@ def _kani_failure_messages(result: Dict[str, Any], returncode: int) -> List[str]
         return f"{prefix}{pid} {check['harness']}: {check['description']} @ {check['location']}"
 
     failed = [fmt(c) for c in result["checks"] if c["status"] == "FAILURE"]
-    if failed:
-        return failed
+    vacuous = [
+        f"VACUOUS {harness_property_id(h) or 'UNKNOWN'} {h}: no input reaches its checks "
+        "(cover unreachable or all assertions unreachable)"
+        for h in result.get("vacuous", [])
+    ]
+    if failed or vacuous:
+        return failed + vacuous
     undetermined = [fmt(c, "UNDETERMINED ") for c in result["checks"] if c["status"] == "UNDETERMINED"]
     if undetermined:
         return undetermined

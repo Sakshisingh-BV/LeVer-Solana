@@ -459,7 +459,8 @@ class SolanaResultMapper(ResultMapper):
             elif status == "failed":
                 detail = "Counterexample found: " + messages.get(pid, "see issues and Kani output.")
             elif _kani_no_verdict(kani):
-                detail = "No verdict: the harness did not compile, timed out or hit its loop bound."
+                detail = ("No verdict: the harness did not compile, timed out, hit its loop bound, "
+                          "or was vacuous (no input reached its checks).")
             else:
                 detail = f"Kani reported '{props[pid]}'."
             checks.append(_check(label, status, detail))

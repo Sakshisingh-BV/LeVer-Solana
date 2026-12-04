@@ -239,6 +239,9 @@ class KaniHarnessWriter(BaseAgent):
         "   accounts have the same key, unless the field is marked `dup`. Model this built-in\n"
         "   check for every pair of mutable accounts not marked `dup`, even though it is not\n"
         "   written in the program; model an explicit `constraint = a.key() != b.key()` too.\n"
+        "13. Non-vacuity: right after each call the harness expects to SUCCEED, add\n"
+        "   `kani::cover!(r.is_ok(), \"SOL-XX success path\");` for that call's result. Kani\n"
+        "   then proves the success path is reachable. Never cover error paths.\n"
     )
 
     #: LLM attempts (first try + retries) before falling back to fail-closed scaffolds.
