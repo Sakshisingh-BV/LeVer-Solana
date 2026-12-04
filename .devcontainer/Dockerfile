@@ -15,8 +15,12 @@
 # (see devcontainer.json), not here.
 #
 # Kani is not installed here yet; it is only needed for the lean/full modes.
+#
+# Ubuntu 24.04 (glibc 2.39) is required: `avm install` downloads Anchor's
+# prebuilt CLI binary, which is linked against glibc 2.39 and does not run on
+# Ubuntu 22.04 (glibc 2.35).
 
-FROM mcr.microsoft.com/devcontainers/base:ubuntu-22.04
+FROM mcr.microsoft.com/devcontainers/base:ubuntu-24.04
 
 ARG RUST_VERSION=1.91.0
 ARG SOLANA_VERSION=3.1.10
