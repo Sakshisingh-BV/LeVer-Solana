@@ -20,6 +20,10 @@ import re
 from typing import Any, Dict, List, Optional
 
 from core.agents import BaseAgent
+from core.solana_config import ANCHOR_WORKSPACE_DEFAULTS
+
+#: anchor-lang version the generated program must compile against (devcontainer ENV).
+ANCHOR_VERSION = ANCHOR_WORKSPACE_DEFAULTS["anchor_version"]
 
 
 def _properties_text(properties: Optional[List[Any]]) -> str:
@@ -50,11 +54,19 @@ class AnchorCoder(BaseAgent):
         "  - Proper error handling with custom error enums\n"
         "\n"
         "[OUTPUT RULES]\n"
-        "1. Return ONE complete `lib.rs` for a single Anchor program (anchor-lang 0.30.x).\n"
+        f"1. Return ONE complete `lib.rs` for a single Anchor program (anchor-lang {ANCHOR_VERSION}).\n"
         "2. Start with `use anchor_lang::prelude::*;` and a `declare_id!(\"...\");` line.\n"
         "3. Include the `#[program]` module, every `#[derive(Accounts)]` context struct,\n"
-        "   `#[account]` state structs with explicit space constants, and an `#[error_code]` enum.\n"
+        "   `#[account]` state structs with explicit space constants, and exactly ONE `#[error_code]` enum.\n"
         "4. No tests, no client code, no Markdown explanations — Rust source only.\n"
+        "\n"
+        "[ANCHOR 1.x API — do not use the older 0.29/0.30 forms]\n"
+        "- Handlers take `Context<MyAccounts>` (no extra lifetimes like `Context<'_, '_, '_, 'info, ...>`).\n"
+        "- CPI: `CpiContext::new(<TargetProgram>::id(), accounts)` — pass the program id, not an AccountInfo.\n"
+        "- Two mutable accounts of the same type are rejected unless marked `#[account(mut, dup)]`;\n"
+        "  when they must be distinct, add `constraint = a.key() != b.key()` instead.\n"
+        "- Use `UncheckedAccount<'info>` (with a `/// CHECK:` comment) instead of raw `AccountInfo<'info>` in Accounts structs.\n"
+        "- `#[instruction(...)]` arguments must match the handler's arguments in name, type and order.\n"
     )
 
     def __init__(self, model_name: Optional[str] = None, api_key: Optional[str] = None,

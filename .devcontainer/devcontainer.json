@@ -1,5 +1,5 @@
 {
-  "name": "LeVer Solana (Rust 1.79.0 | Solana 1.18.26 | Anchor 0.30.1)",
+  "name": "LeVer Solana (Rust 1.91.0 | Solana 3.1.10 | Anchor 1.0.3)",
   "build": {
     "dockerfile": "Dockerfile",
     "context": "."

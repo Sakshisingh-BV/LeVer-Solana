@@ -7,9 +7,10 @@ Target loop (mirrors Solidity): generate → build → formal (Kani) → dynamic
 ## Prerequisites (install once)
 ```bash
 # Rust + Solana + Anchor (versions from core/solana_config.py)
-rustup toolchain install 1.79.0
-sh -c "$(curl -sSfL https://release.anza.xyz/v1.18.26/install)"
-cargo install --git https://github.com/coral-xyz/anchor avm --force && avm install 0.30.1 && avm use 0.30.1
+# Codespaces: all of this is done by .devcontainer/Dockerfile (versions defined there once)
+rustup toolchain install 1.91.0
+sh -c "$(curl -sSfL https://release.anza.xyz/v3.1.10/install)"
+cargo install --git https://github.com/otter-sec/anchor --tag v1.0.3 avm --locked --force && avm install 1.0.3 && avm use 1.0.3
 cargo install --locked kani-verifier && cargo kani setup
 node -v && yarn -v            # for Anchor TS tests
 # Lean (optional, Phase 6): already used by Solidity – elan/lake on PATH
@@ -67,6 +68,6 @@ Windows: run the Solana/Anchor/Kani toolchain in **WSL2** (Anchor/Solana tooling
 
 ## Risks
 - Kani can't execute Solana syscalls/CPI → verify extracted logic only; document unverified surface.
-- LLM-generated Anchor code often fails `anchor build` (version drift) → pin anchor-lang 0.30.1 in prompt.
+- LLM-generated Anchor code often fails `anchor build` (version drift) → the AnchorCoder prompt names the anchor-lang version from ANCHOR_VERSION and lists the 1.x API forms.
 - `anchor test` is slow/flaky on cold start → per-run validator on a free port, hard timeouts.
 - Windows tooling → use WSL2.

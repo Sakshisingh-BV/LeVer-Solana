@@ -6,21 +6,25 @@ All Solana tooling runs **inside a cloud container**. Nothing (Rust, Solana CLI,
 
 | Tool | Version | Source |
 |---|---|---|
-| Rust | **1.79.0** | `rustup`, minimal profile (`.devcontainer/Dockerfile`) |
-| Solana CLI | **1.18.26** | Anza release installer |
-| Anchor | **0.30.1** | `avm` pinned to tag `v0.30.1` |
+| Rust | **1.91.0** | `rustup`, minimal profile (`.devcontainer/Dockerfile`) |
+| Solana CLI | **3.1.10** | Anza release installer |
+| Anchor | **1.0.3** | `avm`, built from tag `v1.0.3` |
 | Node.js | 20 | Dev Container Feature |
 | Python | 3.11 | Dev Container Feature |
-| Kani | *not installed* | planned for the later formal-verification phase |
+| Kani | *not installed* | only needed for the `lean` / `full` modes |
 
-Environment variables set in the container (read by `LeVer/core/solana_config.py`):
+Anchor 1.0.x with Solana 3.1.10 is the pairing recommended by the Anchor 1.0 release notes.
+
+**The versions are defined once**, as `ARG`s at the top of `.devcontainer/Dockerfile`. The Dockerfile exports them as `RUST_VERSION`, `SOLANA_VERSION` and `ANCHOR_VERSION`; `scripts/verify_solana_env.sh` and `LeVer/core/solana_config.py` (and through it the AnchorCoder prompt) read them from there. To change a version, edit the `ARG`, update the `anchor-lang`/`anchor-spl` versions in the program template (`LeVer/experiments/{exp_name}/{run_id}/simulation_env/programs/lever_target/Cargo.toml`) and the fallbacks in `solana_config.py`, then **Rebuild Container**.
+
+Other environment variables set in the container (read by `LeVer/core/solana_config.py`):
 `ANCHOR_CLI=anchor`, `SOLANA_CLI=solana`, `SOLANA_TEST_VALIDATOR_URL=http://127.0.0.1:8899`, `SOLANA_CLUSTER=localnet`.
 
 ## 1. Launch the Codespace (browser only)
 
-1. Open <https://github.com/Sakshisingh-BV/LeVer-Solana> (branch `main`).
+1. Open <https://github.com/Sakshisingh-BV/LeVer-Solana>.
 2. Click **Code → Codespaces → ⋯ → New with options…**
-3. Branch: `main`. Machine type: **2-core** (default for this repo; saves free quota).
+3. Branch: a branch that contains `.devcontainer/` (currently `kani-harness`; `main` does not). Machine type: **2-core** (default for this repo; saves free quota).
 4. Click **Create codespace**.
 
 The first build compiles `avm`/Anchor from source and typically takes **15–25 minutes on 2 cores**. Later starts reuse the cached image and take about a minute. Prebuilds are intentionally **not** enabled.
@@ -36,7 +40,7 @@ bash scripts/verify_solana_env.sh          # versions + anchor build
 bash scripts/verify_solana_env.sh --test   # additionally runs `anchor test` (slower)
 ```
 
-The script checks the pinned versions, confirms Kani is absent, then creates a throw-away Anchor project in a temp directory, runs `anchor build`, and checks that a `.so` is produced. It does not read or modify any file in this repository. The first `anchor build` also downloads Solana platform-tools (several hundred MB), so it is slow once.
+The script checks the versions against the container environment, reports whether Kani is installed, then creates a throw-away Anchor project in a temp directory, runs `anchor build`, and checks that both the program (`.so`) and its IDL (`target/idl/*.json`) are produced. It does not read or modify any file in this repository. The first `anchor build` also downloads Solana platform-tools (several hundred MB), so it is slow once.
 
 Expected last line: `Result: N passed, 0 failed`.
 
@@ -60,10 +64,11 @@ Open the forwarded port 5173 from the **Ports** tab.
 
 | Symptom | Fix |
 |---|---|
-| `anchor: command not found` | `avm use 0.30.1`, then reopen the terminal |
+| `anchor: command not found` | `avm use "$ANCHOR_VERSION"`, then reopen the terminal |
 | Build killed / out of memory | Re-create the Codespace with 4 cores |
-| `anchor build` complains about lockfile version | Delete `Cargo.lock` in the project and rebuild (Rust 1.79 writes lockfile v3) |
-| `anchor test` hangs | Port 8899 busy: `pkill solana-test-validator`, retry |
+| Version check says `RUST_VERSION is not set` | The Codespace was built from an older Dockerfile: **Rebuild Container** |
+| `anchor test` asks for `surfpool` | Anchor 1.x uses Surfpool by default; run `anchor test --validator legacy` to use `solana-test-validator` |
+| `anchor test --validator legacy` hangs | Port 8899 busy: `pkill solana-test-validator`, retry |
 | Env vars missing | Open a new terminal; `containerEnv` applies to new shells |
 
 ## Scope of this phase

@@ -64,10 +64,12 @@ SOLANA_TEST_CONFIG = {
 
 # ── Anchor Workspace Defaults ────────────────────────────────────────
 
+# The devcontainer (.devcontainer/Dockerfile) exports these; the fallbacks only
+# apply outside it and must match the Dockerfile ARGs.
 ANCHOR_WORKSPACE_DEFAULTS = {
-    "anchor_version": os.getenv("ANCHOR_VERSION", "0.30.1"),
-    "solana_version": os.getenv("SOLANA_VERSION", "1.18.26"),
-    "rust_version": os.getenv("RUST_VERSION", "1.79.0"),
+    "anchor_version": os.getenv("ANCHOR_VERSION", "1.0.3"),
+    "solana_version": os.getenv("SOLANA_VERSION", "3.1.10"),
+    "rust_version": os.getenv("RUST_VERSION", "1.91.0"),
     "program_name": "lever_target",
 }
 
