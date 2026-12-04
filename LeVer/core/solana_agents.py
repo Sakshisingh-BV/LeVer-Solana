@@ -235,6 +235,10 @@ class KaniHarnessWriter(BaseAgent):
         "11. In harness setup, start every field that the operation under test must set or\n"
         "   reset (flags, counters, zeroed data, state) at kani::any(), never at the value\n"
         "   the operation should produce; otherwise the harness cannot tell if it did its job.\n"
+        "12. The program uses Anchor 1.x, which itself rejects an instruction when two mutable\n"
+        "   accounts have the same key, unless the field is marked `dup`. Model this built-in\n"
+        "   check for every pair of mutable accounts not marked `dup`, even though it is not\n"
+        "   written in the program; model an explicit `constraint = a.key() != b.key()` too.\n"
     )
 
     #: LLM attempts (first try + retries) before falling back to fail-closed scaffolds.
