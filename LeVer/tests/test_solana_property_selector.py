@@ -96,5 +96,17 @@ class TestSelector(unittest.TestCase):
         self.assertEqual(ids, ["SOL-01", "SOL-03"])
 
 
+    def test_unchecked_account_alone_does_not_add_sol11(self):
+        code = PLAIN + "\n#[derive(Accounts)]\npub struct Close<'info> {\n    /// CHECK: receives rent\n    pub dest: UncheckedAccount<'info>,\n}\n"
+        ids, _ = select_solana_kani_properties(code)
+        self.assertNotIn("SOL-11", ids)
+
+    def test_manual_deserialization_adds_sol11(self):
+        code = PLAIN + "\nfn load(data: &[u8]) { let v = Vault::try_deserialize(&mut &data[..]); }\n"
+        ids, reasons = select_solana_kani_properties(code)
+        self.assertIn("SOL-11", ids)
+        self.assertIn("SOL-11", reasons)
+
+
 if __name__ == "__main__":
     unittest.main()
