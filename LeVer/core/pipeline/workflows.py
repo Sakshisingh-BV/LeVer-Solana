@@ -541,6 +541,21 @@ def _run_solana_kani(ctx, adapter, code, mode, properties=DEFAULT_SOLANA_KANI_PR
         kani_result = {"infra_error": True}
     else:
         kani_result = getattr(adapter, "last_kani_result", None) or {}
+        from core.pipeline.kani_utils import kani_compile_error
+        compile_error = kani_compile_error(kani_result)
+        if compile_error and getattr(adapter, "last_fidelity", None) != "scaffold":
+            # One retry: hand the compiler errors back to the harness writer.
+            print("   Kani harness did not compile; asking the harness writer to fix it (1 retry)...")
+            GLOBAL_LOGGER.log_system("KANI_COMPILE_RETRY", compile_error[-500:])
+            try:
+                retry_spec = adapter.generate_formal_spec(code, properties, compiler_feedback=compile_error)
+                if retry_spec:
+                    adapter.last_kani_result = None
+                    ok, messages = adapter.verify_spec(retry_spec, ctx.workspace)
+                    messages = list(messages or [])
+                    kani_result = getattr(adapter, "last_kani_result", None) or {}
+            except Exception as exc:
+                messages.append(f"kani compile retry failed: {type(exc).__name__}: {exc}")
 
     fidelity = kani_result.get("fidelity") or getattr(adapter, "last_fidelity", None)
     if kani_result.get("infra_error"):

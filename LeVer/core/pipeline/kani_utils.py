@@ -276,6 +276,24 @@ def write_kani_crate(kani_dir: str, lib_rs: str) -> str:
 _HARNESS_NAME_RE = re.compile(r"^sol_(\d{2})(?:_\w*)?$")
 
 
+_COMPILE_ERROR_RE = re.compile(r"could not compile|error\[E\d{4}\]|^error(?:\[\w+\])?:", re.MULTILINE)
+
+
+def kani_compile_error(result: Optional[Dict[str, Any]]) -> Optional[str]:
+    """The compiler error text if *result* (a kani_result dict) is a compile failure, else None.
+
+    A compile failure is a failed run in which no harness ran and no check was reported,
+    and whose output contains a Rust compiler error. Timeouts and missing tools
+    (``infra_error``) and real verification failures are not compile failures.
+    """
+    if not result or result.get("success") or result.get("infra_error"):
+        return None
+    if result.get("checks") or result.get("harnesses"):
+        return None
+    text = "\n".join(str(e) for e in result.get("errors") or [])
+    return text if _COMPILE_ERROR_RE.search(text) else None
+
+
 def harness_property_id(harness_name: str) -> Optional[str]:
     """Map a harness name to its property id: ``"sol_07_arithmetic_overflow"`` → ``"SOL-07"``.
 

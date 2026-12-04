@@ -164,7 +164,8 @@ class SolanaAdapter(TargetAdapter):
         logic = extract_logic_module(code)
         self.last_fidelity = "real" if logic is not None else "model"
         writer = self.harness_writer
-        spec = writer.write_kani_harness(code, eligible, logic_module=logic)
+        spec = writer.write_kani_harness(code, eligible, logic_module=logic,
+                                         compiler_feedback=kwargs.get("compiler_feedback"))
         if writer.last_used_fallback:
             self.last_fidelity = "scaffold"
         return spec

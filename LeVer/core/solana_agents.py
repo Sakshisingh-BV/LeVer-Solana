@@ -249,7 +249,8 @@ class KaniHarnessWriter(BaseAgent):
         self.last_errors: List[str] = []
 
     def write_kani_harness(self, program_code: str, properties: List[Any], *,
-                           logic_module: Optional[str] = None) -> str:
+                           logic_module: Optional[str] = None,
+                           compiler_feedback: Optional[str] = None) -> str:
         """Return the Kani crate's ``lib.rs`` text for the Kani-eligible *properties*.
 
         With *logic_module* (from ``extract_logic_module``) the LLM must copy it
@@ -297,6 +298,11 @@ class KaniHarnessWriter(BaseAgent):
         [TASK]
         Return the complete standalone Kani `lib.rs`.
         """
+        if compiler_feedback:
+            user_prompt += (
+                "\n[PREVIOUS lib.rs DID NOT COMPILE]\n" + compiler_feedback[-3000:]
+                + "\nReturn a corrected, complete lib.rs that compiles. Keep the same harness names.\n"
+            )
         print("   KaniHarnessWriter is writing Kani harnesses...")
         prompt = user_prompt
         for attempt in range(1, self.MAX_ATTEMPTS + 1):
