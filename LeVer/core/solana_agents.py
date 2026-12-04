@@ -217,6 +217,9 @@ class KaniHarnessWriter(BaseAgent):
         "   longest loop it runs (at least 33 when comparing 32-byte keys), and keep\n"
         "   symbolic strings, vectors and account lists small (at most 4 elements/bytes\n"
         "   beyond what the property needs).\n"
+        "10. Lamports are bounded by the total supply (< 2^60). When a harness expects a call\n"
+        "   to SUCCEED, kani::assume every lamport balance and amount it adds together is\n"
+        "   below 1 << 60, so a rejected overflow is never mistaken for a broken property.\n"
     )
 
     #: LLM attempts (first try + retries) before falling back to fail-closed scaffolds.
