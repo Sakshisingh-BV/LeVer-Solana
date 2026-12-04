@@ -220,6 +220,9 @@ class KaniHarnessWriter(BaseAgent):
         "10. Lamports are bounded by the total supply (< 2^60). When a harness expects a call\n"
         "   to SUCCEED, kani::assume every lamport balance and amount it adds together is\n"
         "   below 1 << 60, so a rejected overflow is never mistaken for a broken property.\n"
+        "11. In harness setup, start every field that the operation under test must set or\n"
+        "   reset (flags, counters, zeroed data, state) at kani::any(), never at the value\n"
+        "   the operation should produce; otherwise the harness cannot tell if it did its job.\n"
     )
 
     #: LLM attempts (first try + retries) before falling back to fail-closed scaffolds.
