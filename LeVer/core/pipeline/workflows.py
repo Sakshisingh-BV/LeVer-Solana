@@ -730,13 +730,18 @@ def workflow_solana_generate_only(ctx, adapter, requirement, mode, max_iters=3):
             continue
         print(f"   Anchor build PASSED: program {build['program_name']} ({build['program_id']})")
 
-        print(f"4. Kani verification (mode: {mode})...")
-        from core.solana_property_selector import select_solana_kani_properties
-        kani_props, kani_reasons = select_solana_kani_properties(candidate)
-        if kani_reasons:
-            print("   Kani properties added from code: "
-                  + ", ".join(f"{pid} ({why})" for pid, why in kani_reasons.items()))
-        kani = _run_solana_kani(ctx, adapter, candidate, mode, properties=kani_props)
+        if mode in SOLANA_KANI_MODES:
+            print(f"4. Kani verification (mode: {mode})...")
+            from core.solana_property_selector import select_solana_kani_properties
+            kani_props, kani_reasons = select_solana_kani_properties(candidate)
+            if kani_reasons:
+                print("   Kani properties added from code: "
+                      + ", ".join(f"{pid} ({why})" for pid, why in kani_reasons.items()))
+            kani = _run_solana_kani(ctx, adapter, candidate, mode, properties=kani_props)
+        else:
+            # Not "4. Kani verification": the UI would show a Formal checks stage this mode does not have.
+            print(f"4. Kani: skipped in mode {mode}.")
+            kani = _kani_skipped(f"kani not run in mode '{mode}'")
         ctx.checkpoint.save_stage("kani_result", kani)
 
         print("5. Anchor test: not implemented (see SOLANA_VERIFICATION_ROADMAP.md).")
