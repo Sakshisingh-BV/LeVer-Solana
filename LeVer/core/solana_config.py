@@ -21,6 +21,13 @@ SOLANA_CLUSTER = os.getenv("SOLANA_CLUSTER", "localnet")
 ANCHOR_CLI = os.getenv("ANCHOR_CLI", "anchor")
 SOLANA_CLI = os.getenv("SOLANA_CLI", "solana")
 CARGO_KANI_CLI = os.getenv("CARGO_KANI_CLI", "cargo-kani")
+SOLANA_KEYGEN_CLI = os.getenv("SOLANA_KEYGEN_CLI", "solana-keygen")
+
+# Wall-clock limit for one `anchor build`, in seconds ($ANCHOR_BUILD_TIMEOUT).
+# The first build of a run compiles every dependency, which takes several
+# minutes on a 2-core Codespace; later iterations reuse that build cache.
+DEFAULT_ANCHOR_BUILD_TIMEOUT = 1200
+ANCHOR_BUILD_TIMEOUT_ENV = "ANCHOR_BUILD_TIMEOUT"
 
 # ── Test Keypairs (LOCAL-NET ONLY — never use on mainnet) ────────────
 # These are well-known devnet/localnet keypairs for testing.

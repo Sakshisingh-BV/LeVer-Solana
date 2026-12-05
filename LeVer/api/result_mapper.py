@@ -358,8 +358,61 @@ def _harness_label(harness: str) -> str:
     return parts[2].replace("_", " ") if len(parts) == 3 and parts[0] == "sol" else name
 
 
+_BUILD_STATUS = {"passed": "passed", "failed": "failed", "infra_error": "unknown", "not_run": "skipped"}
+_BUILD_LOCATION = re.compile(r"-->\s*Target\.rs:(\d+)")
+
+
+def _program_source_path(build: Optional[Dict[str, Any]]) -> str:
+    """Where the program lives in the Anchor workspace: ``programs/<crate>/src/lib.rs``."""
+    from core.solana_config import ANCHOR_WORKSPACE_DEFAULTS
+    name = (build or {}).get("program_name") or ANCHOR_WORKSPACE_DEFAULTS["program_name"]
+    return f"programs/{name}/src/lib.rs"
+
+
 class SolanaResultMapper(ResultMapper):
     NOT_IMPLEMENTED = "Not implemented yet — see SOLANA_VERIFICATION_ROADMAP.md."
+
+    # -- anchor build ---------------------------------------------------
+
+    @classmethod
+    def _build_check(cls, build: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+        name = "Anchor build (anchor build)"
+        if build is None:
+            return _check(name, "skipped", cls.NOT_IMPLEMENTED)
+        status = _BUILD_STATUS.get(str(build.get("status")), "unknown")
+        messages = [str(m) for m in build.get("messages") or []]
+        if status == "passed":
+            outputs = ["program .so"] + (["IDL"] if (build.get("artifacts") or {}).get("idl") else [])
+            detail = (f"Program {build.get('program_name')} built ({' and '.join(outputs)} produced); "
+                      f"program id {build.get('program_id')}.")
+        elif status == "failed":
+            detail = f"{len(messages)} compiler error(s). First: " + (messages[0] if messages else "no output")
+        elif status == "unknown":
+            detail = "anchor build could not run (infrastructure error): " + "; ".join(messages)
+        else:
+            detail = "; ".join(messages) or "anchor build was not run."
+        return _check(name, status, detail)
+
+    @staticmethod
+    def _build_issues(build: Optional[Dict[str, Any]], source_path: str) -> List[Dict[str, Any]]:
+        if not build:
+            return []
+        messages = [str(m) for m in build.get("messages") or []]
+        if build.get("status") == "infra_error":
+            return [{"id": "anchor-build-infra", "title": "anchor build did not run", "severity": "infrastructure",
+                     "description": "; ".join(messages) or "anchor build could not be started.",
+                     "suggestion": "Run scripts/verify_solana_env.sh to check the Anchor/Solana toolchain."}]
+        if build.get("status") != "failed":
+            return []
+        issues = []
+        for i, message in enumerate(messages):
+            issue = {"id": f"anchor-build-{i}", "title": message.splitlines()[0][:160] if message else "Build error",
+                     "severity": "compile", "description": message, "file": source_path}
+            line = _BUILD_LOCATION.search(message)
+            if line:
+                issue["line"] = int(line.group(1))
+            issues.append(issue)
+        return issues
 
     def map(self, spec, exit_code, logs):
         ws = spec.workspace
@@ -372,8 +425,11 @@ class SolanaResultMapper(ResultMapper):
         kani_raw = _read_json(ws / "kani_workspace" / "kani_result.json") or \
             (_read_json(ws / "checkpoint.json").get("kani_result") or {})
         harness_src = _read_text(ws / "kani_workspace" / "src" / "lib.rs")
+        # Runs from before the build stage store the string "not_implemented" here.
+        build = (result_json.get("verification") or {}).get("anchor_build")
+        build = build if isinstance(build, dict) else None
 
-        files = [{"path": "programs/lever_target/src/lib.rs", "language": "rust", "content": source}]
+        files = [{"path": _program_source_path(build), "language": "rust", "content": source}]
         if harness_src:
             files.append({"path": KANI_LIB_PATH, "language": "rust", "content": harness_src})
 
@@ -382,14 +438,14 @@ class SolanaResultMapper(ResultMapper):
             _check("Anchor source generation", "passed" if valid else "failed",
                    "Structurally valid Anchor program (anchor_lang import + #[program])." if valid
                    else result_json.get("reason") or "Generated source failed the structural check."),
-            _check("Anchor build (anchor build)", "skipped", self.NOT_IMPLEMENTED),
+            self._build_check(build),
         ]
         checks.extend(self._kani_checks(spec, kani, kani_raw))
         checks.append(_check("Anchor tests (anchor test + local validator)", "skipped", self.NOT_IMPLEMENTED))
 
-        verification = self._verification(valid, kani, result_json, checks)
-        issues = self._issues(kani, kani_raw)
-        summary = self._summary(spec, result_json, kani, kani_raw, valid)
+        verification = self._verification(valid, kani, result_json, checks, build)
+        issues = self._build_issues(build, files[0]["path"]) + self._issues(kani, kani_raw)
+        summary = self._summary(spec, result_json, kani, kani_raw, valid, build)
         report = {
             "filename": f"lever-{spec.run_id}-report.json", "mimeType": "application/json",
             "content": json.dumps({
@@ -420,6 +476,8 @@ class SolanaResultMapper(ResultMapper):
             if spec.cli_mode == "no_lean":
                 return [_check(name, "skipped", "Mode no_lean skips formal verification.")]
             return [_check(name, "unknown", "No Kani result was recorded for this run.")]
+        if _kani_status(kani.get("status")) == "skipped":
+            return [_check(name, "skipped", f"Kani skipped: {kani.get('reason') or 'not run'}.")]
         if kani_raw.get("infra_error"):
             return [_check(name, "unknown", "Kani could not run (infrastructure error); see logs.")]
 
@@ -472,13 +530,26 @@ class SolanaResultMapper(ResultMapper):
         return checks
 
     @staticmethod
-    def _verification(valid, kani, result_json, checks) -> Dict[str, Any]:
+    def _verification(valid, kani, result_json, checks, build=None) -> Dict[str, Any]:
         reason = result_json.get("reason") or ""
         if not result_json:
             return {"status": "unknown", "detail": "The pipeline exited before writing result.json.", "checks": checks}
         if not valid:
             return {"status": "failed", "detail": reason or "Generation failed.", "checks": checks}
-        if kani is None:
+        built = build is not None and build.get("status") == "passed"
+        if build is not None and not built:
+            if build.get("status") == "failed":
+                return {"status": "failed", "checks": checks,
+                        "detail": reason or "anchor build failed; see the compiler errors under Issues."}
+            return {"status": "unknown", "checks": checks,
+                    "detail": reason or "anchor build could not run, so the program was not compiled."}
+        kani_skipped = kani is None or _kani_status(kani.get("status")) == "skipped"
+        if kani_skipped:
+            if built:
+                why = (kani or {}).get("reason") or "not run"
+                return {"status": "passed", "checks": checks,
+                        "detail": f"anchor build passed: the program compiles to a deployable .so. Kani skipped "
+                                  f"({why}); anchor test is not implemented yet."}
             return {"status": "skipped", "checks": checks,
                     "detail": "Anchor program generated and validated. Kani, anchor build and local-validator "
                               "tests were not executed."}
@@ -488,8 +559,11 @@ class SolanaResultMapper(ResultMapper):
                     "detail": f"Kani gave no verdict for some properties ({reason}). No property was "
                               "disproved (compile error, timeout or loop bound too small)."}
         status = _kani_status(kani.get("status"))
+        passed_detail = ("anchor build passed and all Kani harnesses verified. anchor test is not implemented yet."
+                         if built else
+                         "All Kani harnesses verified. anchor build / anchor test are still pending (roadmap).")
         detail = {
-            "passed": "All Kani harnesses verified. anchor build / anchor test are still pending (roadmap).",
+            "passed": passed_detail,
             "failed": "Kani found counterexamples for at least one property. " + reason,
         }.get(status, "Kani verdict unavailable. " + reason)
         return {"status": status, "detail": detail.strip(), "checks": checks}
@@ -565,14 +639,21 @@ class SolanaResultMapper(ResultMapper):
         return "\n".join(parts)
 
     @staticmethod
-    def _summary(spec, result_json, kani, kani_raw, valid) -> str:
+    def _summary(spec, result_json, kani, kani_raw, valid, build=None) -> str:
         lines = [
             f"Target: Solana (Anchor) · mode {spec.cli_mode} · model {result_json.get('model') or spec.model or 'default'}",
             f"Generation: {'valid' if valid else 'invalid'} after {result_json.get('iterations', '?')}/"
             f"{result_json.get('max_iterations', spec.max_iters)} iteration(s).",
         ]
-        if kani is None:
-            lines.append("Kani: not run.")
+        if build is None:
+            lines.append("Anchor build: not run.")
+        else:
+            line = f"Anchor build: {str(build.get('status') or 'unknown').upper()}"
+            if build.get("program_name"):
+                line += f" · program {build['program_name']} ({build.get('program_id') or '?'})"
+            lines.append(line)
+        if kani is None or _kani_status(kani.get("status")) == "skipped":
+            lines.append(f"Kani: not run ({(kani or {}).get('reason') or 'no result'}).")
         else:
             props = kani.get("properties") or {}
             passed = [p for p, s in sorted(props.items()) if _kani_status(s) == "passed"]
@@ -583,7 +664,7 @@ class SolanaResultMapper(ResultMapper):
                 lines.append("Counterexamples: " + ", ".join(failed))
             if kani.get("unverified_surface"):
                 lines.append("Not covered: " + ", ".join(kani["unverified_surface"]))
-        lines.append("Anchor build / anchor test: pending (roadmap).")
+        lines.append("Anchor test: pending (roadmap).")
         lines.append(f"Workspace: {spec.workspace}")
         return "\n".join(lines)
 

@@ -79,7 +79,9 @@ SOLANA_RULES: List[_StageRule] = COMMON_RULES + [
     (re.compile(r"^1\. Generating Anchor"), lambda m: "Generate"),
     (re.compile(r"^1\. Repairing"), lambda m: "Generate (repair)"),
     (re.compile(r"^2\. Validating Anchor"), lambda m: "Validate"),
-    (re.compile(r"^3\. Anchor build"), lambda m: "Report"),
+    (re.compile(r"^3\. Anchor build"), lambda m: "Compile"),
+    (re.compile(r"^4\. Kani verification"), lambda m: "Formal checks"),
+    (re.compile(r"^5\. Anchor test"), lambda m: "Report"),
 ]
 
 STAGE_RULES: Dict[str, List[_StageRule]] = {"solidity": SOLIDITY_RULES, "solana": SOLANA_RULES}

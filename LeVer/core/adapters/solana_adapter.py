@@ -11,9 +11,10 @@
 #   generate_formal_spec()   → core.solana_agents.KaniHarnessWriter (scaffold fallback)
 #   verify_spec()            → "cargo kani" on a standalone crate (pipeline/kani_utils.py)
 #   extract_counterexample() → kani_utils.extract_kani_counterexample()
+#   check_compilation()      → "anchor build" in <workspace>/simulation_env
+#                              (pipeline/anchor_build.py)
 #
 # Phase 2 (planned — see SOLANA_VERIFICATION_ROADMAP.md, NOT implemented):
-#   check_compilation()      → "anchor build"
 #   generate_test_harness()  → Anchor TS/Rust tests
 #   run_tests()              → "anchor test" + solana-test-validator
 # ──────────────────────────────────────────────────────────────────────
@@ -97,6 +98,58 @@ def _fmt_seconds(value: float) -> str:
     return str(int(value)) if float(value).is_integer() else str(value)
 
 
+# ── anchor build helpers ─────────────────────────────────────────────
+
+class _ToolError(Exception):
+    """A required CLI is missing or failed: an infrastructure problem, not a code problem."""
+
+
+def _build_timeout(timeout: Optional[float]) -> float:
+    """*timeout* if given, else $ANCHOR_BUILD_TIMEOUT, else DEFAULT_ANCHOR_BUILD_TIMEOUT."""
+    from core import solana_config
+
+    if timeout is not None:
+        return float(timeout)
+    raw = os.getenv(solana_config.ANCHOR_BUILD_TIMEOUT_ENV, "").strip()
+    try:
+        value = float(raw) if raw else solana_config.DEFAULT_ANCHOR_BUILD_TIMEOUT
+    except ValueError:
+        value = solana_config.DEFAULT_ANCHOR_BUILD_TIMEOUT
+    return value if value > 0 else solana_config.DEFAULT_ANCHOR_BUILD_TIMEOUT
+
+
+def _text(value: Any) -> str:
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value or ""
+
+
+def _keygen(cli: str, args: List[str]) -> str:
+    cmd = cli.split() + args
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=60)
+    except FileNotFoundError as exc:
+        raise _ToolError(f"{cmd[0]} not found") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise _ToolError(f"{' '.join(cmd)} timed out") from exc
+    if proc.returncode != 0:
+        detail = ((proc.stderr or "") + (proc.stdout or "")).strip().splitlines()
+        raise _ToolError(f"{' '.join(cmd[:2])} failed: {detail[-1] if detail else proc.returncode}")
+    return (proc.stdout or "").strip()
+
+
+def _program_keypair_id(keygen_cli: str, keypair_path: str) -> str:
+    """Public key of the program keypair at *keypair_path*, creating the keypair if missing."""
+    if not os.path.isfile(keypair_path):
+        os.makedirs(os.path.dirname(keypair_path), exist_ok=True)
+        _keygen(keygen_cli, ["new", "--no-bip39-passphrase", "--silent", "--outfile", keypair_path])
+    pubkey = _keygen(keygen_cli, ["pubkey", keypair_path]).split()
+    if not pubkey:
+        raise _ToolError(f"{keygen_cli} pubkey printed nothing for {keypair_path}")
+    return pubkey[-1]
+
+
 class SolanaAdapter(TargetAdapter):
     """Adapter for Solana / Anchor targets (Anchor CLI + Kani Model Checker)."""
 
@@ -104,7 +157,7 @@ class SolanaAdapter(TargetAdapter):
     toolchain = "Anchor CLI + solana-test-validator + Kani"
     required_tools = ("anchor", "solana", "cargo", "cargo-kani")
     optional_tools = ("solana-test-validator",)
-    implemented_stages = ("generate", "repair", "validate", "formal_spec", "verify", "counterexample")
+    implemented_stages = ("generate", "repair", "validate", "compile", "formal_spec", "verify", "counterexample")
 
     def __init__(self, model_name: Optional[str] = None, **kwargs: Any):
         self.model_name = model_name or os.getenv("LLM_MODEL") or None
@@ -114,6 +167,8 @@ class SolanaAdapter(TargetAdapter):
         self.last_fidelity: Optional[str] = None
         #: Contents of kani_result.json from the last verify_spec() call.
         self.last_kani_result: Optional[Dict[str, Any]] = None
+        #: Contents of build_result.json from the last check_compilation() call.
+        self.last_build_result: Optional[Dict[str, Any]] = None
 
     @property
     def coder(self):
@@ -141,8 +196,97 @@ class SolanaAdapter(TargetAdapter):
         from core.pipeline.solana_utils import is_plausible_anchor_source
         return is_plausible_anchor_source(code)
 
-    def check_compilation(self, code: str, workspace: str) -> Tuple[bool, str]:
-        raise NotImplementedError(f"SolanaAdapter.check_compilation (anchor build) — {ROADMAP}")
+    def check_compilation(
+        self, code: str, workspace: str, *, timeout: Optional[float] = None
+    ) -> Tuple[bool, str]:
+        """Run ``anchor build`` on *code* in ``<workspace>/simulation_env``.
+
+        The crate is named after the ``#[program]`` module. Its program id comes
+        from ``target/deploy/<name>-keypair.json`` (created with solana-keygen on
+        the first build and reused by later iterations), and ``declare_id!`` is
+        set to it. The source that was actually built is kept in
+        ``last_build_result["source"]``.
+
+        Returns ``(True, "")`` when the build succeeds and produced the program
+        ``.so``; otherwise ``(False, errors)`` where *errors* are the compiler's
+        error blocks with paths shown as ``Target.rs``. A missing tool or a
+        timeout is an infrastructure error (``infra_error`` true in
+        ``last_build_result``), not a fault of the code.
+        """
+        from core import solana_config
+        from core.pipeline import anchor_build as ab
+
+        defaults = solana_config.ANCHOR_WORKSPACE_DEFAULTS
+        name = ab.program_name(code, defaults["program_name"])
+        project = os.path.join(workspace, ab.ANCHOR_PROJECT_DIR)
+        deploy_dir = os.path.join(project, "target", "deploy")
+        result: Dict[str, Any] = {
+            "status": "infra_error", "infra_error": True, "program_name": name, "program_id": None,
+            "anchor_version": defaults["anchor_version"], "messages": [], "artifacts": {},
+            "source": code, "project_dir": project,
+        }
+
+        try:
+            program_id = _program_keypair_id(
+                solana_config.SOLANA_KEYGEN_CLI, os.path.join(deploy_dir, f"{name}-keypair.json")
+            )
+        except _ToolError as exc:
+            result["messages"] = [f"infra_error: {exc}"]
+            return self._finish_build(project, result, "")
+
+        source = ab.with_program_id(code, program_id)
+        result.update(program_id=program_id, source=source)
+        ab.write_anchor_workspace(
+            project, name, program_id, source,
+            anchor_version=defaults["anchor_version"],
+            cluster=solana_config.SOLANA_CLUSTER,
+            wallet=solana_config.SOLANA_TEST_CONFIG["accounts"]["Deployer"]["keypair_path"],
+            lockfile_template=ab.lockfile_template(),
+        )
+
+        limit = _build_timeout(timeout)
+        cmd = solana_config.ANCHOR_CLI.split() + ["build"]
+        result["command"] = cmd
+        env = dict(os.environ, CARGO_TERM_COLOR="never", NO_COLOR="1")
+        try:
+            proc = subprocess.run(
+                cmd, cwd=project, capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=limit, env=env,
+            )
+        except FileNotFoundError:
+            result["messages"] = [f"infra_error: {cmd[0]} not found"]
+            return self._finish_build(project, result, "")
+        except subprocess.TimeoutExpired as exc:
+            result["messages"] = [f"infra_error: anchor build timeout after {_fmt_seconds(limit)}s"]
+            return self._finish_build(project, result, _text(exc.stdout) + _text(exc.stderr))
+
+        output = (proc.stdout or "") + (proc.stderr or "")
+        so_path = os.path.join(deploy_dir, f"{name}.so")
+        idl_path = os.path.join(project, "target", "idl", f"{name}.json")
+        result["infra_error"] = False
+        result["returncode"] = proc.returncode
+        if proc.returncode == 0 and os.path.isfile(so_path):
+            result["status"] = "passed"
+            result["artifacts"] = {"program": so_path, **({"idl": idl_path} if os.path.isfile(idl_path) else {})}
+        else:
+            result["status"] = "failed"
+            result["messages"] = ab.extract_build_errors(
+                output, source_path=f"programs/{name}/src/lib.rs"
+            ) if proc.returncode != 0 else [f"anchor build exited 0 but produced no {name}.so"]
+        return self._finish_build(project, result, output)
+
+    def _finish_build(self, project: str, result: Dict[str, Any], output: str) -> Tuple[bool, str]:
+        """Save build.log / build_result.json, set last_build_result, return the stage verdict."""
+        os.makedirs(project, exist_ok=True)
+        from core.pipeline.anchor_build import strip_ansi
+        with open(os.path.join(project, "build.log"), "w", encoding="utf-8", newline="\n") as f:
+            f.write(strip_ansi(output))
+        saved = {k: v for k, v in result.items() if k != "source"}
+        with open(os.path.join(project, "build_result.json"), "w", encoding="utf-8", newline="\n") as f:
+            json.dump(saved, f, indent=2)
+        self.last_build_result = result
+        ok = result["status"] == "passed"
+        return ok, "" if ok else "\n\n".join(result["messages"])
 
     # ── Formal Verification ──────────────────────────────────────────
     def generate_formal_spec(self, code, properties, **kwargs) -> str:

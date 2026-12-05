@@ -1,6 +1,6 @@
-# Solana Verification Roadmap (PLAN ONLY – nothing here is implemented)
+# Solana Verification Roadmap
 
-Current state: `SolanaAdapter` has generate / repair / validate. Stubs (`NotImplementedError`): `check_compilation`, `generate_formal_spec`, `verify_spec`, `generate_test_harness`, `run_tests`, `extract_counterexample`. Helpers `kani_utils.py` (`parse_kani_output` partial) and `solana_utils.py` exist. Config in `core/solana_config.py`. Template workspace: `experiments/{exp_name}/{run_id}/simulation_env`.
+Current state: `SolanaAdapter` has generate / repair / validate / `check_compilation` (anchor build) / Kani (`generate_formal_spec`, `verify_spec`, `extract_counterexample`). Stubs (`NotImplementedError`): `generate_test_harness`, `run_tests`. Helpers `kani_utils.py` (`parse_kani_output` partial) and `solana_utils.py` exist. Config in `core/solana_config.py`. Template workspace: `experiments/{exp_name}/{run_id}/simulation_env`.
 
 Target loop (mirrors Solidity): generate → build → formal (Kani) → dynamic (Anchor tests) → counterexample → repair → repeat.
 
@@ -17,12 +17,13 @@ node -v && yarn -v            # for Anchor TS tests
 ```
 Windows: run the Solana/Anchor/Kani toolchain in **WSL2** (Anchor/Solana tooling is Linux/macOS first). Point `ANCHOR_CLI`, `SOLANA_CLI`, `CARGO_KANI_CLI` env vars at the WSL wrappers.
 
-## Phase 1 – Workspace + `anchor build`
-- **What:** materialise generated `Target.rs` into `simulation_env/programs/lever_target/src/lib.rs`; fill `Anchor.toml`/`Cargo.toml`; real program id via `anchor keys sync`.
-- **How:** implement `SolanaAdapter.check_compilation` using `solana_utils.validate_anchor_project_structure` + subprocess; feed compiler errors back to `AnchorCoder.repair_anchor_code`.
-- **Commands:** `anchor build` (in `simulation_env/`), `cargo check --manifest-path programs/lever_target/Cargo.toml`
-- **Expected:** exit 0, `target/deploy/lever_target.so` exists; failure → rustc diagnostics captured.
-- **Deliverables:** working compile stage in `workflow_solana_*`; mapper check "Anchor build" = passed/failed; API stage `Compile`.
+## Phase 1 – Workspace + `anchor build` (implemented)
+- `SolanaAdapter.check_compilation` (helpers in `core/pipeline/anchor_build.py`) writes `<run>/simulation_env/` with `Anchor.toml`, a workspace `Cargo.toml` and `programs/<name>/` where `<name>` is the program's `#[program] mod` name.
+- `anchor-lang` / `anchor-spl` are pinned to exactly `$ANCHOR_VERSION` (`=1.0.3`); anchor-lang features (`init-if-needed`, `event-cpi`, `lazy-account`) and `anchor-spl` are added only when the source uses them.
+- Program id: `solana-keygen` creates `target/deploy/<name>-keypair.json` once per run, and `declare_id!` is set to its public key. `Target.rs` holds that built source.
+- Optional: a `Cargo.lock` at `LeVer/core/templates/anchor/Cargo.lock` (or `$ANCHOR_CARGO_LOCK`) is copied into each new workspace so all runs resolve the same crates.
+- Workflow step 3 (every mode): build errors (paths shown as `Target.rs`) go to the next `repair_code` call; the run passes only once the build succeeds. A missing tool or timeout (`$ANCHOR_BUILD_TIMEOUT`, default 1200 s) is `infra_error` and ends the run without repair. Kani runs only on a program that built.
+- Output: `simulation_env/build.log`, `simulation_env/build_result.json`, `result.json["verification"]["anchor_build"]`; UI stage `Compile`, check "Anchor build", one issue per compiler error.
 
 ## Phase 2 – Property selection
 - **What:** choose from `properties/solana.json` (SOL-01 signer, SOL-02 owner, PDA, CPI, overflow…) per requirement.

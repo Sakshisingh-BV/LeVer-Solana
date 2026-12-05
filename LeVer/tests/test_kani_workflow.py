@@ -53,6 +53,12 @@ class FakeAdapter:
     def is_valid_source(self, code):
         return bool(code)
 
+    def check_compilation(self, code, workspace):
+        """The build always passes here; anchor build has its own tests (test_anchor_build.py)."""
+        self.last_build_result = {"status": "passed", "infra_error": False, "program_name": "p",
+                                  "program_id": "Prog1111", "messages": [], "artifacts": {}, "source": code}
+        return True, ""
+
     def generate_formal_spec(self, code, properties, **kw):
         self.spec_calls.append((code, list(properties)))
         if self.spec:

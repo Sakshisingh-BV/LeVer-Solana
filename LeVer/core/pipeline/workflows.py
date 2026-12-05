@@ -594,14 +594,55 @@ def _run_solana_kani(ctx, adapter, code, mode, properties=DEFAULT_SOLANA_KANI_PR
     return section
 
 
-def workflow_solana_generate_only(ctx, adapter, requirement, mode, max_iters=3):
-    """Solana workflow: generate + structurally validate an Anchor program, then Kani.
+def _anchor_build_not_run(reason):
+    return {"status": "not_run", "program_name": None, "program_id": None,
+            "messages": [reason], "artifacts": {}}
 
-    Routed through ``SolanaAdapter`` (see core/adapter_factory.py). In modes
-    "full"/"lean_only" the Kani stage runs after structural validation and is
-    non-blocking: its outcome is recorded in result.json["verification"]["kani"]
-    but does not change ``passed``. ``anchor build`` and ``anchor test`` are still
-    not executed (SOLANA_VERIFICATION_ROADMAP.md).
+
+def _run_solana_build(adapter, code, workspace):
+    """``anchor build`` stage; returns ``(section, built_source)``. Never raises.
+
+    *section* is result.json["verification"]["anchor_build"]. *built_source* is
+    the code that was compiled (its ``declare_id!`` set to the run's program id),
+    or *code* when the adapter did not report one.
+    """
+    adapter.last_build_result = None
+    try:
+        ok, diagnostics = adapter.check_compilation(code, workspace)
+    except Exception as exc:  # tooling bug, not a code problem
+        message = f"infra_error: anchor build raised {type(exc).__name__}: {exc}"
+        GLOBAL_LOGGER.log_system("ANCHOR_BUILD_INFRA_ERROR", message)
+        return {**_anchor_build_not_run(message), "status": "infra_error"}, code
+
+    raw = getattr(adapter, "last_build_result", None) or {}
+    if raw.get("infra_error"):
+        status = "infra_error"
+    else:
+        status = "passed" if ok else "failed"
+    messages = list(raw.get("messages") or ([] if ok else [diagnostics or "anchor build failed"]))
+    section = {
+        "status": status,
+        "program_name": raw.get("program_name"),
+        "program_id": raw.get("program_id"),
+        "messages": messages,
+        "artifacts": dict(raw.get("artifacts") or {}),
+    }
+    GLOBAL_LOGGER.log_system("ANCHOR_BUILD_RESULT", json.dumps(
+        {k: section[k] for k in ("status", "program_name", "program_id", "messages")}))
+    return section, raw.get("source") or code
+
+
+def workflow_solana_generate_only(ctx, adapter, requirement, mode, max_iters=3):
+    """Solana workflow: generate an Anchor program, ``anchor build`` it, then Kani.
+
+    Routed through ``SolanaAdapter`` (see core/adapter_factory.py). Every mode
+    builds the program; a build that fails sends the compiler errors back to the
+    LLM for repair, up to *max_iters* iterations, and the run passes only once
+    ``anchor build`` succeeds. A build that cannot run at all (tool missing,
+    timeout) ends the run without repair attempts. In modes "full"/"lean_only"
+    the Kani stage runs on the built program and is non-blocking: its outcome is
+    recorded in result.json["verification"]["kani"] but does not change
+    ``passed``. ``anchor test`` is not executed yet (SOLANA_VERIFICATION_ROADMAP.md).
     """
     if mode not in THREE_MODES:
         raise ValueError(f"Unsupported mode: {mode}")
@@ -611,20 +652,24 @@ def workflow_solana_generate_only(ctx, adapter, requirement, mode, max_iters=3):
     ctx.checkpoint.save_stage("target", "solana")
     last_reason = "maximum iterations exhausted"
     current_code = ctx.checkpoint.load_stage("anchor_code") or ""
+    generation_valid = False
+    build = _anchor_build_not_run("no structurally valid source")
+    #: Compiler errors of the last build; only the next repair sees them.
+    build_feedback = []
 
     def _write_result(passed, reason, kani=None):
         result = {
             "target": "solana",
             "mode": mode,
             "model": model,
-            "decision_policy": "generation_only",
+            "decision_policy": "anchor_build",
             "passed": bool(passed),
-            "generation_valid": bool(passed),
+            "generation_valid": generation_valid,
             "iterations": ctx.iteration,
             "max_iterations": max_iters,
             "reason": reason,
             "verification": {
-                "anchor_build": "not_implemented",
+                "anchor_build": build,
                 "kani": kani or _kani_skipped("kani stage not reached"),
                 "anchor_test": "not_implemented",
             },
@@ -644,7 +689,10 @@ def workflow_solana_generate_only(ctx, adapter, requirement, mode, max_iters=3):
             )
         else:
             print("1. Repairing the current Anchor program...")
-            candidate = adapter.repair_code(current_code, "\n".join(ctx.feedback_constraints))
+            candidate = adapter.repair_code(
+                current_code, "\n".join(list(ctx.feedback_constraints) + build_feedback)
+            )
+        build_feedback = []
 
         print("2. Validating Anchor program structure...")
         if not adapter.is_valid_source(candidate):
@@ -656,13 +704,33 @@ def workflow_solana_generate_only(ctx, adapter, requirement, mode, max_iters=3):
             print(f"   FAILED: {last_reason}")
             continue
 
+        generation_valid = True
+
+        print("3. Anchor build (anchor build)...")
+        build, candidate = _run_solana_build(adapter, candidate, ctx.workspace)
         current_code = candidate
         ctx.checkpoint.save_stage("anchor_code", candidate)
+        ctx.checkpoint.save_stage("anchor_build_result", build)
         with open(os.path.join(ctx.workspace, "Target.rs"), "w", encoding="utf-8") as f:
             f.write(candidate)
         print("   Anchor source saved to Target.rs")
 
-        print(f"3. Kani verification (mode: {mode})...")
+        if build["status"] == "infra_error":
+            last_reason = "anchor build could not run: " + "; ".join(build["messages"])
+            print(f"   Anchor build INFRA ERROR: {'; '.join(build['messages'])}")
+            _write_result(False, last_reason, kani=_kani_skipped("anchor build did not run"))
+            return False
+        if build["status"] != "passed":
+            first = build["messages"][0].splitlines()[0] if build["messages"] else "no error output"
+            last_reason = f"anchor build failed: {first}"
+            build_feedback = ["anchor build failed. Fix every compiler error below:"] + build["messages"]
+            print(f"   Anchor build FAILED ({len(build['messages'])} error(s)):")
+            for message in build["messages"]:
+                print("      " + message.replace("\n", "\n      "))
+            continue
+        print(f"   Anchor build PASSED: program {build['program_name']} ({build['program_id']})")
+
+        print(f"4. Kani verification (mode: {mode})...")
         from core.solana_property_selector import select_solana_kani_properties
         kani_props, kani_reasons = select_solana_kani_properties(candidate)
         if kani_reasons:
@@ -671,17 +739,17 @@ def workflow_solana_generate_only(ctx, adapter, requirement, mode, max_iters=3):
         kani = _run_solana_kani(ctx, adapter, candidate, mode, properties=kani_props)
         ctx.checkpoint.save_stage("kani_result", kani)
 
-        print("4. Anchor build / anchor test: not implemented (see SOLANA_VERIFICATION_ROADMAP.md).")
+        print("5. Anchor test: not implemented (see SOLANA_VERIFICATION_ROADMAP.md).")
         _write_result(
             True,
-            f"Anchor source generated and structurally validated; Kani {kani['status']}; "
-            "build and anchor test stages pending",
+            f"anchor build passed; Kani {kani['status']}; anchor test pending",
             kani=kani,
         )
         return True
 
     _write_result(False, last_reason, kani=_kani_skipped(
         "kani not run in mode '%s'" % mode if mode not in SOLANA_KANI_MODES
+        else "anchor build did not pass" if generation_valid
         else "no structurally valid source"
     ))
     return False
