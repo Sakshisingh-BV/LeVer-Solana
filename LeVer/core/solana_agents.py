@@ -12,6 +12,11 @@
 # KaniHarnessWriter: LLM agent that writes the standalone Kani crate lib.rs
 #   write_kani_harness()    → harnesses for Kani-eligible properties; falls back
 #                             to fail-closed scaffolds on LLM error / invalid output
+#
+# AnchorTestWriter: LLM agent that writes LiteSVM integration tests
+#   write_tests()           → "functional" (2a, honest users) or "attacks"
+#                             (2b, Mallory/Sybil vs selected SOL properties);
+#                             LeVer's prelude (pipeline/litesvm_tests.py) is prepended
 # ──────────────────────────────────────────────────────────────────────
 
 from __future__ import annotations
@@ -345,3 +350,147 @@ class KaniHarnessWriter(BaseAgent):
         parts = ["// LeVer Kani crate: fail-closed scaffolds (no valid LLM harness available).\n"]
         parts += [generate_kani_harness_scaffold(program_code, pid, "") for pid in property_ids]
         return "\n".join(parts)
+
+
+# ── LiteSVM test writer (dynamic tests, 2a functional + 2b adversarial) ──
+
+_TEST_FN_RE = re.compile(r"#\s*\[\s*test\s*\]\s*(?:#\s*\[[^\]]*\]\s*)*fn\s+(\w+)\s*\(")
+#: How much of the IDL JSON goes into the prompt (the source is always sent whole).
+MAX_IDL_CHARS = 12000
+
+
+def validate_test_body(suite: str, body: str) -> List[str]:
+    """Problems that make a test file unusable before it is even compiled."""
+    from core.pipeline.litesvm_tests import TEST_PREFIX, attack_property
+
+    problems: List[str] = []
+    names = _TEST_FN_RE.findall(body or "")
+    if not names:
+        problems.append("no `#[test] fn ...` found")
+    prefix = TEST_PREFIX[suite]
+    wrong = [n for n in names if not n.startswith(prefix)]
+    if wrong:
+        problems.append(f"every test name must start with `{prefix}`; rename: {', '.join(wrong)}")
+    if suite == "attacks":
+        untagged = [n for n in names if n.startswith(prefix) and attack_property(n) is None]
+        if untagged:
+            problems.append("attack tests must be named `attack_sol_XX_<what>` with the property number; "
+                            f"rename: {', '.join(untagged)}")
+    if re.search(r"\bmod\s+lever\b", body or ""):
+        problems.append("do not copy or redefine the `lever` prelude module")
+    if (body or "").count("{") != (body or "").count("}"):
+        problems.append("unbalanced braces (output truncated or malformed)")
+    return problems
+
+
+def _attack_properties_text(properties: Optional[List[Dict]]) -> str:
+    lines: List[str] = []
+    for prop in properties or []:
+        notes = prop.get("annotations") or {}
+        lines.append(f"- {prop['id']} {prop.get('name', '')}: {prop.get('invariant_template') or prop.get('description', '')}")
+        if notes.get("common_vuln"):
+            lines.append(f"    typical bug: {notes['common_vuln']}")
+        scenario = notes.get("attacker_test") or {}
+        if scenario:
+            lines.append(f"    example scenario: setup: {scenario.get('setup', '')} | attack: {scenario.get('attack', '')}"
+                         f" | expected: {scenario.get('expected', '')}")
+    return "\n".join(lines) or "None"
+
+
+class AnchorTestWriter(BaseAgent):
+    """LLM agent that writes LiteSVM integration tests for a built Anchor program.
+
+    It writes only `#[test]` functions; LeVer prepends its prelude (module `lever`,
+    see core/pipeline/litesvm_tests.py) to every file.
+    """
+
+    SYSTEM_PROMPT = (
+        "You are a Solana security test engineer. You write Rust integration tests that run an\n"
+        f"Anchor (anchor-lang {ANCHOR_VERSION}) program inside LiteSVM, an in-process Solana VM.\n"
+        "\n"
+        "[ENVIRONMENT — already in scope through LeVer's prelude; do NOT redefine or copy it]\n"
+        "- `let env = setup();` → fresh chain with the program loaded and four funded users:\n"
+        "  `env.alice`, `env.bob` (honest) and `env.mallory`, `env.sybil` (attackers), all `Keypair`.\n"
+        "- `program` is the program crate: `program::instruction::<Ix> { args }` (instruction data),\n"
+        "  `program::accounts::<Ctx> { field: Pubkey, .. }` (accounts, one Pubkey per Accounts field),\n"
+        "  state structs such as `program::Counter`. `env.program_id`, `SYSTEM_PROGRAM` are Pubkeys.\n"
+        "- `ix(data, accounts) -> Instruction`; you may edit `ix.accounts[i]` (an `AccountMeta`) afterwards.\n"
+        "- Sending (`payer` pays the fee and signs; `extra` = every other required signer):\n"
+        "    env.setup_ok(\"what\", &[ix], &payer, &[&other])   // preparation that must succeed\n"
+        "    env.expect_ok(\"what\", &[ix], &payer, &[])        // honest action that must succeed\n"
+        "    env.expect_err(\"what\", &[ix], &payer, &[])       // honest action the requirement forbids\n"
+        "    env.expect_rejected(\"what\", &[ix], &mallory, &[]) // the attack step: must be rejected\n"
+        "    env.send(&[ix], &payer, &[]) -> Result<(), String> // raw send\n"
+        "- State: `env.fetch::<program::State>(&addr) -> Option<State>`, `env.lamports(&addr)`, `env.exists(&addr)`,\n"
+        "  `env.pda(&[b\"seed\", key.as_ref()]) -> (Pubkey, u8)`.\n"
+        "- `breach(\"why\")` / `breach_if(cond, \"why\")`: report that an attack changed protected state.\n"
+        "- Every signer of a transaction must be passed (payer + extra), otherwise the test panics.\n"
+        "  A new account created with `init` (not a PDA) is a `Keypair::new()` that must sign (in `extra`).\n"
+        "\n"
+        "[OUTPUT RULES]\n"
+        "1. Return only Rust test code: `#[test] fn ...` functions plus small helper fns if needed.\n"
+        "   No prelude, no `mod lever`, no `#![...]`, no `main`, no Markdown.\n"
+        "2. Use only the program crate and the prelude; you may add `use` lines for items of\n"
+        "   `anchor_lang` or the program crate. No other crates, no async, no network, no files.\n"
+        "3. Each test starts with `let env = setup();` and is independent of the others.\n"
+        "4. Read account and instruction names, argument types and PDA seeds from the program source\n"
+        "   and IDL exactly; build accounts structs with every field.\n"
+        "5. Give every send a short label (`\"what\"`) that says what the step does.\n"
+        "6. Keep the file compact: well under 400 lines.\n"
+    )
+
+    FUNCTIONAL_TASK = (
+        "[TASK: FUNCTIONAL TESTS]\n"
+        "Write tests named `functional_<what>` that check the program does what the requirement says,\n"
+        "using only honest users (alice, bob): every instruction's main success path, the resulting\n"
+        "account state (`assert_eq!(.., .., \"message\")` on fetched state), and each rule the requirement\n"
+        "states explicitly (use `expect_err` when the requirement says an action must fail).\n"
+        "Do not write attacks here."
+    )
+
+    ATTACK_TASK = (
+        "[TASK: ADVERSARIAL TESTS]\n"
+        "Write tests named `attack_sol_XX_<what>` (XX = property number, e.g. `attack_sol_01_mallory_increments`).\n"
+        "For each property below that applies to this program, write at least one attack:\n"
+        "  1. prepare a legitimate state with honest users through `env.setup_ok(..)`;\n"
+        "  2. let mallory (or sybil) perform the attack with `env.expect_rejected(..)`, OR, when the\n"
+        "     attack transaction may succeed without harm, send it with `env.send(..)` and then check the\n"
+        "     protected state with `breach_if(..)`;\n"
+        "  3. optionally assert afterwards with `breach_if` that the honest state did not change.\n"
+        "Only `expect_rejected` / `breach` / `breach_if` may report a vulnerability: never use `assert!`,\n"
+        "`unwrap()` or `expect()` to judge the attack itself (only for preparation).\n"
+        "Missing-signer attacks: build the honest instruction, set `ix.accounts[i].is_signer = false` for the\n"
+        "victim's account and do not pass the victim's keypair.\n"
+        "For a property that cannot apply to this program (e.g. it makes no CPI), write no test; add one line\n"
+        "`// SKIP SOL-XX: <reason>` instead."
+    )
+
+    def __init__(self, model_name: Optional[str] = None, api_key: Optional[str] = None,
+                 base_url: Optional[str] = None, **kwargs: Any):
+        super().__init__(model_name=model_name, api_key=api_key, base_url=base_url)
+
+    def write_tests(self, suite: str, *, requirement: str, code: str, crate: str, idl: str = "",
+                    properties: Optional[List[Dict]] = None, previous: str = "",
+                    problems: Optional[List[str]] = None) -> str:
+        """Rust test functions for *suite* ("functional" or "attacks").
+
+        *previous* and *problems* (compiler errors, invalid names, tests that could not
+        set up their scenario) turn the call into a fix of the earlier file.
+        """
+        task = self.FUNCTIONAL_TASK if suite == "functional" else self.ATTACK_TASK
+        parts = [
+            f"[REQUIREMENT]\n{requirement}",
+            f"[PROGRAM SOURCE — crate `{crate}`, also available as `program`]\n{code}",
+        ]
+        if idl:
+            parts.append(f"[IDL]\n{idl[:MAX_IDL_CHARS]}")
+        if suite == "attacks":
+            parts.append(f"[PROPERTIES TO ATTACK]\n{_attack_properties_text(properties)}")
+        parts.append(task)
+        if previous and problems:
+            parts.append("[YOUR PREVIOUS TEST FILE]\n" + previous)
+            parts.append("[PROBLEMS TO FIX — return the complete corrected test code]\n"
+                         + "\n\n".join(problems))
+        print(f"   AnchorTestWriter is writing {suite} tests"
+              f"{' (fixing the previous file)' if previous and problems else ''}...")
+        return self._query_llm(self.SYSTEM_PROMPT, "\n\n".join(parts))

@@ -13,10 +13,10 @@
 #   extract_counterexample() → kani_utils.extract_kani_counterexample()
 #   check_compilation()      → "anchor build" in <workspace>/simulation_env
 #                              (pipeline/anchor_build.py)
-#
-# Phase 2 (planned — see SOLANA_VERIFICATION_ROADMAP.md, NOT implemented):
-#   generate_test_harness()  → Anchor TS/Rust tests
-#   run_tests()              → "anchor test" + solana-test-validator
+#   generate_test_harness()  → core.solana_agents.AnchorTestWriter: LiteSVM tests,
+#                              functional (2a) or adversarial (2b)
+#   run_tests()              → "cargo test" with LiteSVM, in-process, no validator
+#                              (pipeline/litesvm_tests.py)
 # ──────────────────────────────────────────────────────────────────────
 
 from __future__ import annotations
@@ -28,7 +28,6 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from core.adapters.base import TargetAdapter
 
-ROADMAP = "see SOLANA_VERIFICATION_ROADMAP.md (Phase 2)"
 
 #: Default wall-clock limit for one ``cargo kani`` run, in seconds.
 DEFAULT_KANI_TIMEOUT = 300
@@ -118,6 +117,15 @@ def _build_timeout(timeout: Optional[float]) -> float:
     return value if value > 0 else solana_config.DEFAULT_ANCHOR_BUILD_TIMEOUT
 
 
+def _positive_env_float(name: str, default: float) -> float:
+    raw = os.getenv(name, "").strip()
+    try:
+        value = float(raw) if raw else default
+    except ValueError:
+        value = default
+    return value if value > 0 else default
+
+
 def _text(value: Any) -> str:
     if isinstance(value, bytes):
         return value.decode("utf-8", errors="replace")
@@ -154,10 +162,11 @@ class SolanaAdapter(TargetAdapter):
     """Adapter for Solana / Anchor targets (Anchor CLI + Kani Model Checker)."""
 
     target = "solana"
-    toolchain = "Anchor CLI + solana-test-validator + Kani"
+    toolchain = "Anchor CLI + LiteSVM + Kani"
     required_tools = ("anchor", "solana", "cargo", "cargo-kani")
-    optional_tools = ("solana-test-validator",)
-    implemented_stages = ("generate", "repair", "validate", "compile", "formal_spec", "verify", "counterexample")
+    optional_tools = ()
+    implemented_stages = ("generate", "repair", "validate", "compile", "formal_spec", "verify",
+                          "test_harness", "run_tests", "counterexample")
 
     def __init__(self, model_name: Optional[str] = None, **kwargs: Any):
         self.model_name = model_name or os.getenv("LLM_MODEL") or None
@@ -169,6 +178,7 @@ class SolanaAdapter(TargetAdapter):
         self.last_kani_result: Optional[Dict[str, Any]] = None
         #: Contents of build_result.json from the last check_compilation() call.
         self.last_build_result: Optional[Dict[str, Any]] = None
+        self._test_writer = None
 
     @property
     def coder(self):
@@ -242,6 +252,7 @@ class SolanaAdapter(TargetAdapter):
             cluster=solana_config.SOLANA_CLUSTER,
             wallet=solana_config.SOLANA_TEST_CONFIG["accounts"]["Deployer"]["keypair_path"],
             lockfile_template=ab.lockfile_template(),
+            dev_dependencies=solana_config.LITESVM_DEV_DEPENDENCIES,
         )
 
         limit = _build_timeout(timeout)
@@ -392,12 +403,103 @@ class SolanaAdapter(TargetAdapter):
             return True, []
         return False, messages
 
-    # ── Testing / Simulation ─────────────────────────────────────────
-    def generate_test_harness(self, code, properties, **kwargs) -> str:
-        raise NotImplementedError(f"SolanaAdapter.generate_test_harness (Anchor tests) — {ROADMAP}")
+    # ── Testing / Simulation (LiteSVM, no validator) ─────────────────
+    @property
+    def test_writer(self):
+        if self._test_writer is None:
+            from core.solana_agents import AnchorTestWriter
+            self._test_writer = AnchorTestWriter(model_name=self.model_name)
+        return self._test_writer
 
-    def run_tests(self, workspace: str, **kwargs) -> Dict[str, Any]:
-        raise NotImplementedError(f"SolanaAdapter.run_tests (anchor test) — {ROADMAP}")
+    def generate_test_harness(self, code, properties, *, suite: str = "functional", requirement: str = "",
+                              crate: str = "", idl: str = "", previous: str = "",
+                              problems: Optional[List[str]] = None, **kwargs) -> str:
+        """LLM-written LiteSVM test functions for *suite* ("functional" or "attacks").
+
+        *properties* are catalogue entries (dicts) to attack; ignored for "functional".
+        *previous* + *problems* ask the writer to fix an earlier file.
+        """
+        return self.test_writer.write_tests(
+            suite, requirement=requirement, code=code, crate=crate, idl=idl,
+            properties=properties, previous=previous, problems=problems,
+        )
+
+    def run_tests(self, workspace: str, *, suite: str, crate: str, body: str = "",
+                  timeout: Optional[float] = None, **kwargs) -> Dict[str, Any]:
+        """Write ``lever_<suite>.rs`` (prelude + *body*) and run it with ``cargo test``.
+
+        Needs a successful check_compilation() first (the test loads
+        ``target/deploy/<crate>.so``). *suite* "smoke" runs LeVer's own environment
+        check and ignores *body*.
+
+        Returns ``success``/``passed``/``failed``/``details`` (base contract) plus
+        ``compiled``, ``compile_errors``, ``tests``, and the classification from
+        core.pipeline.litesvm_tests.classify (``failed``/``breaches``/``inconclusive``
+        are ``{test: message}``; ``failed`` in the base contract is the count of
+        tests that did not pass). A missing cargo, a timeout, or a build problem
+        outside the test file is ``infra_error``.
+        """
+        from core import solana_config
+        from core.pipeline import litesvm_tests as lt
+        from core.pipeline.anchor_build import ANCHOR_PROJECT_DIR, strip_ansi
+
+        project = os.path.join(workspace, ANCHOR_PROJECT_DIR)
+        if suite == "smoke":
+            body = lt.SMOKE_TESTS
+        path = lt.write_test_file(project, crate, suite, body)
+        stem = lt.test_file_stem(suite)
+        cmd = solana_config.CARGO_CLI.split() + [
+            "test", "--manifest-path", os.path.join("programs", crate, "Cargo.toml"),
+            "--test", stem, "--color", "never",
+        ]
+        limit = _positive_env_float(solana_config.LITESVM_TEST_TIMEOUT_ENV,
+                                    solana_config.DEFAULT_LITESVM_TEST_TIMEOUT) if timeout is None else float(timeout)
+        env = dict(os.environ, CARGO_TERM_COLOR="never", NO_COLOR="1", RUST_BACKTRACE="0")
+        base: Dict[str, Any] = {
+            "suite": suite, "file": path, "command": cmd, "infra_error": False, "compiled": False,
+            "compile_errors": [], "tests": {}, "passed": 0, "failed": 0, "success": False,
+            "breaches": {}, "inconclusive": {}, "failures": {}, "ignored": [], "messages": [],
+        }
+
+        def finish(result: Dict[str, Any], output: str) -> Dict[str, Any]:
+            output = strip_ansi(output)
+            result["details"] = output[-20000:]
+            with open(os.path.join(project, f"test_{suite}.log"), "w", encoding="utf-8", newline="\n") as f:
+                f.write(output)
+            return result
+
+        try:
+            proc = subprocess.run(cmd, cwd=project, capture_output=True, text=True, encoding="utf-8",
+                                  errors="replace", timeout=limit, env=env)
+        except FileNotFoundError:
+            return finish({**base, "infra_error": True, "messages": [f"infra_error: {cmd[0]} not found"]}, "")
+        except subprocess.TimeoutExpired as exc:
+            return finish({**base, "infra_error": True,
+                           "messages": [f"infra_error: cargo test timeout after {_fmt_seconds(limit)}s"]},
+                          _text(exc.stdout) + _text(exc.stderr))
+
+        output = (proc.stdout or "") + (proc.stderr or "")
+        parsed = lt.parse_cargo_test(output, crate=crate, suite=suite)
+        result = {**base, "compiled": parsed["compiled"], "compile_errors": parsed["compile_errors"],
+                  "tests": parsed["tests"], "failures": parsed["failures"], "returncode": proc.returncode}
+        if not parsed["compiled"]:
+            if not any(f"{stem}.rs" in e for e in parsed["compile_errors"]):
+                # The test file itself was fine; cargo could not build or fetch its dependencies.
+                result["infra_error"] = True
+                result["messages"] = ["infra_error: cargo test could not build the test environment: "
+                                      + (parsed["compile_errors"][0] if parsed["compile_errors"] else "no output")]
+            return finish(result, output)
+
+        classified = lt.classify(parsed)
+        result.update(
+            passed=len(classified["passed"]),
+            failed=len(parsed["tests"]) - len(classified["passed"]) - len(classified["ignored"]),
+            failures=classified["failed"], breaches=classified["breaches"],
+            inconclusive=classified["inconclusive"], ignored=classified["ignored"],
+            passed_tests=classified["passed"],
+        )
+        result["success"] = proc.returncode == 0 and result["failed"] == 0
+        return finish(result, output)
 
     # ── Counterexample Extraction ────────────────────────────────────
     def extract_counterexample(self, tool_output: str) -> Optional[Dict[str, Any]]:

@@ -23,7 +23,6 @@ export default function NewRunPage({ onRun, notify, embedded = false }: { onRun:
   const serviceNote = backend.state === 'checking' ? 'Checking backend…'
     : backend.state === 'offline' ? 'Backend unreachable — start the LeVer API (python -m api in LeVer/) to generate code'
     : !capability ? 'Backend online'
-    : target === 'solana' ? 'Backend online · Solana: generation + structural validation (anchor build / Kani / tests pending)'
     : capability.pipeline_ready ? `Backend online · ${capability.toolchain}`
     : `Backend online · missing tools: ${missingTools.join(', ') || 'none'}`;
   const upload = useRef<HTMLInputElement>(null);

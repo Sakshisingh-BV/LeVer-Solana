@@ -13,6 +13,13 @@ THREE_MODES = {"full", "lean_only", "no_lean"}
 #: Solana modes that run the Kani stage. "lean_only" is the CLI's lean mode.
 SOLANA_KANI_MODES = {"full", "lean_only"}
 
+#: Solana modes that run the LiteSVM dynamic tests (as Solidity runs Foundry in these modes).
+SOLANA_DYNAMIC_MODES = {"full", "no_lean"}
+
+#: Extra test-writer attempts per suite when its tests do not compile or cannot set up
+#: their scenario ($LEVER_TEST_WRITER_RETRIES).
+DEFAULT_TEST_WRITER_RETRIES = 2
+
 #: Static default Kani property set until property selection is wired in.
 DEFAULT_SOLANA_KANI_PROPERTIES = tuple(
     pid for pid in ("SOL-01", "SOL-02", "SOL-04", "SOL-07", "SOL-08") if pid in KANI_ELIGIBLE
@@ -632,17 +639,233 @@ def _run_solana_build(adapter, code, workspace):
     return section, raw.get("source") or code
 
 
-def workflow_solana_generate_only(ctx, adapter, requirement, mode, max_iters=3):
-    """Solana workflow: generate an Anchor program, ``anchor build`` it, then Kani.
+# ── LiteSVM dynamic tests (2a functional + 2b adversarial) ───────────
 
-    Routed through ``SolanaAdapter`` (see core/adapter_factory.py). Every mode
-    builds the program; a build that fails sends the compiler errors back to the
-    LLM for repair, up to *max_iters* iterations, and the run passes only once
-    ``anchor build`` succeeds. A build that cannot run at all (tool missing,
-    timeout) ends the run without repair attempts. In modes "full"/"lean_only"
-    the Kani stage runs on the built program and is non-blocking: its outcome is
-    recorded in result.json["verification"]["kani"] but does not change
-    ``passed``. ``anchor test`` is not executed yet (SOLANA_VERIFICATION_ROADMAP.md).
+def _dynamic_skipped(reason):
+    return {"status": "skipped", "reason": reason, "functional": None, "attacks": None,
+            "properties": {}, "messages": [], "feedback": []}
+
+
+def _test_writer_retries():
+    raw = os.getenv("LEVER_TEST_WRITER_RETRIES", "").strip()
+    try:
+        value = int(raw) if raw else DEFAULT_TEST_WRITER_RETRIES
+    except ValueError:
+        value = DEFAULT_TEST_WRITER_RETRIES
+    return max(0, value)
+
+
+def _test_fn_source(body, name, max_lines=60):
+    """Source of test function *name* in *body* (for repair feedback), or ""."""
+    import re
+
+    match = re.search(rf"\bfn\s+{re.escape(name)}\s*\(", body or "")
+    if not match:
+        return ""
+    start = body.rfind("\n", 0, match.start()) + 1
+    open_brace = body.find("{", match.end())
+    if open_brace < 0:
+        return ""
+    depth, end = 0, open_brace
+    for end in range(open_brace, len(body)):
+        if body[end] == "{":
+            depth += 1
+        elif body[end] == "}":
+            depth -= 1
+            if depth == 0:
+                break
+    return "\n".join(body[start:end + 1].splitlines()[:max_lines])
+
+
+def _suite_status(suite, result):
+    if not result.get("compiled"):
+        return "test_error"
+    bad = result.get("failures") if suite == "functional" else result.get("breaches")
+    if bad:
+        return "failed"
+    if result.get("inconclusive") or not result.get("passed_tests"):
+        return "unknown"
+    return "passed"
+
+
+def _run_test_suite(adapter, suite, *, code, crate, requirement, idl, properties, workspace):
+    """Write, run and, when needed, fix one LLM-written suite.
+
+    The writer gets another attempt (up to $LEVER_TEST_WRITER_RETRIES) when its file
+    is unusable, does not compile, or has tests that fail before reaching what they
+    check (``inconclusive``): those are test problems, not program problems.
+    Returns ``(run_tests result, test body, status)``.
+    """
+    from core.solana_agents import validate_test_body
+
+    body, problems, result, compiled_run = "", [], {}, None
+    attempts = 1 + _test_writer_retries()
+    for attempt in range(attempts):
+        body = adapter.generate_test_harness(
+            code, properties, suite=suite, requirement=requirement, crate=crate, idl=idl,
+            previous=body if problems else "", problems=problems or None,
+        )
+        problems = validate_test_body(suite, body)
+        if problems:
+            result = {"compiled": False, "tests": {}, "compile_errors": [],
+                      "messages": ["unusable test file: " + "; ".join(problems)]}
+            print(f"      {suite}: unusable test file ({'; '.join(problems)})")
+            continue
+        result = adapter.run_tests(workspace, suite=suite, crate=crate, body=body)
+        if result.get("infra_error"):
+            return result, body, "infra_error"
+        if not result.get("compiled"):
+            problems = ["The test file does not compile. Fix every error:"] + list(result.get("compile_errors") or [])
+            print(f"      {suite}: tests do not compile ({len(result.get('compile_errors') or [])} error(s))")
+            continue
+        compiled_run = (result, body)
+        if result.get("inconclusive") and attempt < attempts - 1:
+            problems = [
+                "These tests failed before reaching what they check (setup step, missing signer, wrong "
+                "account or argument), so they prove nothing. Fix them and keep the other tests unchanged:"
+            ] + [f"{name}: {message}" for name, message in result["inconclusive"].items()]
+            print(f"      {suite}: {len(result['inconclusive'])} test(s) could not set up their scenario; "
+                  "asking the test writer to fix them")
+            continue
+        break
+    if not result.get("compiled") and compiled_run is not None:
+        result, body = compiled_run
+    return result, body, _suite_status(suite, result)
+
+
+def _suite_section(result, status):
+    return {
+        "status": status,
+        "tests": dict(result.get("tests") or {}),
+        "passed": list(result.get("passed_tests") or []),
+        "failed": dict(result.get("failures") or {}) if result.get("compiled") else {},
+        "breaches": dict(result.get("breaches") or {}),
+        "inconclusive": dict(result.get("inconclusive") or {}),
+        "compile_errors": list(result.get("compile_errors") or []),
+        "messages": list(result.get("messages") or []),
+        "file": result.get("file"),
+    }
+
+
+def _run_solana_dynamic(adapter, *, requirement, code, build, workspace):
+    """LiteSVM stage; returns result.json["verification"]["litesvm_tests"]. Never raises.
+
+    1. LeVer's smoke test checks the test environment itself (prelude, .so, LiteSVM);
+       if it fails, the stage is ``infra_error``: nothing the LLM writes could pass.
+    2. 2a functional tests (honest users) and 2b attack tests (Mallory/Sybil against
+       the selected SOL properties) are written by the LLM and run with cargo test.
+
+    ``status``: ``failed`` (a functional test failed or an attack succeeded: the
+    program must be repaired; ``feedback`` holds what to tell the repair),
+    ``unknown`` (tests could not be made to work), ``infra_error`` or ``passed``.
+    """
+    from core.pipeline.litesvm_tests import attack_property, skipped_properties
+    from core.solana_property_selector import property_entries, select_solana_attack_properties
+
+    crate = build.get("program_name")
+    idl = ""
+    idl_path = (build.get("artifacts") or {}).get("idl")
+    if idl_path and os.path.isfile(idl_path):
+        with open(idl_path, encoding="utf-8", errors="replace") as f:
+            idl = f.read()
+    attack_ids, reasons = select_solana_attack_properties(code)
+    entries = {p["id"]: p for p in property_entries(attack_ids)}
+    section = {"status": "infra_error", "crate": crate, "attack_properties": attack_ids,
+               "property_reasons": reasons, "functional": None, "attacks": None,
+               "properties": {}, "messages": [], "feedback": []}
+    if reasons:
+        print("   Attack properties added from code: "
+              + ", ".join(f"{pid} ({why})" for pid, why in reasons.items()))
+
+    try:
+        print("   Checking the LiteSVM test environment (LeVer smoke test)...")
+        smoke = adapter.run_tests(workspace, suite="smoke", crate=crate)
+        if smoke.get("infra_error") or not smoke.get("success"):
+            detail = (smoke.get("messages") or smoke.get("compile_errors")
+                      or list((smoke.get("failures") or {}).values()) or ["smoke test failed"])
+            section["messages"] = ["infra_error: LiteSVM test environment check failed: " + str(detail[0])[:2000]]
+            return section
+        suites = {}
+        for suite in ("functional", "attacks"):
+            print(f"   {'2a functional' if suite == 'functional' else '2b adversarial'} tests...")
+            result, body, status = _run_test_suite(
+                adapter, suite, code=code, crate=crate, requirement=requirement, idl=idl,
+                properties=list(entries.values()), workspace=workspace,
+            )
+            suites[suite] = (result, body, status)
+            if status == "infra_error":
+                section["messages"] = list(result.get("messages") or ["infra_error: cargo test failed"])
+                return section
+    except Exception as exc:  # LLM or tooling failure, not a program problem
+        section["messages"] = [f"infra_error: dynamic tests raised {type(exc).__name__}: {exc}"]
+        GLOBAL_LOGGER.log_system("LITESVM_INFRA_ERROR", section["messages"][0])
+        return section
+
+    (f_result, f_body, f_status), (a_result, a_body, a_status) = suites["functional"], suites["attacks"]
+    section["functional"] = _suite_section(f_result, f_status)
+    section["attacks"] = _suite_section(a_result, a_status)
+    section["attacks"]["skipped_properties"] = skipped_properties(a_body)
+
+    tests_by_pid = {}
+    for name in (a_result.get("tests") or {}):
+        tests_by_pid.setdefault(attack_property(name), []).append(name)
+    for pid in attack_ids:
+        names = tests_by_pid.get(pid, [])
+        if any(n in section["attacks"]["breaches"] for n in names):
+            section["properties"][pid] = "breached"
+        elif any(n in section["attacks"]["inconclusive"] for n in names):
+            section["properties"][pid] = "inconclusive"
+        elif names and all(n in section["attacks"]["passed"] for n in names):
+            section["properties"][pid] = "passed"
+        elif pid in section["attacks"]["skipped_properties"]:
+            section["properties"][pid] = "not_applicable"
+        else:
+            section["properties"][pid] = "untested"
+
+    statuses = {f_status, a_status}
+    if "failed" in statuses:
+        section["status"] = "failed"
+    elif statuses & {"unknown", "test_error"}:
+        section["status"] = "unknown"
+    else:
+        section["status"] = "passed"
+
+    for name, message in section["functional"]["failed"].items():
+        section["feedback"].append(
+            f"Functional test `{name}` failed: {message}\nTest:\n{_test_fn_source(f_body, name)}")
+    for name, message in section["attacks"]["breaches"].items():
+        pid = attack_property(name)
+        prop = entries.get(pid, {})
+        section["feedback"].append(
+            f"{pid} ({prop.get('name', 'security property')}): attack `{name}` succeeded; the program must "
+            f"reject it. {message}\nRemediation: {prop.get('remediation') or 'enforce the property'}\n"
+            f"Attack test:\n{_test_fn_source(a_body, name)}")
+    for label, part in (("functional", section["functional"]), ("attacks", section["attacks"])):
+        section["messages"].append(
+            f"{label}: {part['status']} ({len(part['passed'])} passed, {len(part['failed'])} failed, "
+            f"{len(part['breaches'])} breach(es), {len(part['inconclusive'])} inconclusive)")
+        if part["compile_errors"] and part["status"] == "test_error":
+            section["messages"].append(f"{label}: the test writer's file never compiled")
+    GLOBAL_LOGGER.log_system("LITESVM_RESULT", json.dumps(
+        {k: section[k] for k in ("status", "properties", "messages")}))
+    return section
+
+
+def workflow_solana_generate_only(ctx, adapter, requirement, mode, max_iters=3):
+    """Solana workflow: generate an Anchor program, build it, Kani, then LiteSVM tests.
+
+    Routed through ``SolanaAdapter`` (see core/adapter_factory.py). Per iteration:
+
+    3. ``anchor build`` (every mode). Compiler errors go to the next repair.
+    4. Kani (modes "full"/"lean_only"), non-blocking: recorded in
+       result.json["verification"]["kani"], it does not change ``passed``.
+    5. LiteSVM dynamic tests (modes "full"/"no_lean"): 2a functional tests and 2b
+       attacks on the selected SOL properties, run in-process (no validator). A
+       failed functional test or a successful attack goes to the next repair.
+
+    The run passes when the build and (where they run) the dynamic tests pass.
+    A stage that cannot run (tool missing, timeout) or tests that cannot be made
+    to work end the run without further repairs: changing the program would not help.
     """
     if mode not in THREE_MODES:
         raise ValueError(f"Unsupported mode: {mode}")
@@ -654,15 +877,16 @@ def workflow_solana_generate_only(ctx, adapter, requirement, mode, max_iters=3):
     current_code = ctx.checkpoint.load_stage("anchor_code") or ""
     generation_valid = False
     build = _anchor_build_not_run("no structurally valid source")
-    #: Compiler errors of the last build; only the next repair sees them.
-    build_feedback = []
+    kani = dynamic = None
+    #: Build errors / test failures of this iteration; only the next repair sees them.
+    next_feedback = []
 
-    def _write_result(passed, reason, kani=None):
+    def _write_result(passed, reason):
         result = {
             "target": "solana",
             "mode": mode,
             "model": model,
-            "decision_policy": "anchor_build",
+            "decision_policy": "anchor_build+litesvm" if mode in SOLANA_DYNAMIC_MODES else "anchor_build",
             "passed": bool(passed),
             "generation_valid": generation_valid,
             "iterations": ctx.iteration,
@@ -670,8 +894,14 @@ def workflow_solana_generate_only(ctx, adapter, requirement, mode, max_iters=3):
             "reason": reason,
             "verification": {
                 "anchor_build": build,
-                "kani": kani or _kani_skipped("kani stage not reached"),
-                "anchor_test": "not_implemented",
+                "kani": kani or _kani_skipped(
+                    f"kani not run in mode '{mode}'" if mode not in SOLANA_KANI_MODES
+                    else "anchor build did not pass" if generation_valid
+                    else "no structurally valid source"),
+                "litesvm_tests": dynamic or _dynamic_skipped(
+                    f"dynamic tests not run in mode '{mode}'" if mode not in SOLANA_DYNAMIC_MODES
+                    else "anchor build did not pass" if generation_valid
+                    else "no structurally valid source"),
             },
         }
         with open(os.path.join(ctx.workspace, "result.json"), "w", encoding="utf-8") as f:
@@ -680,6 +910,7 @@ def workflow_solana_generate_only(ctx, adapter, requirement, mode, max_iters=3):
 
     while ctx.iteration < max_iters:
         ctx.iteration += 1
+        kani = dynamic = None
         print(f"\n======== ITERATION {ctx.iteration}/{max_iters} (solana:{mode}) ========")
 
         if ctx.iteration == 1 or not current_code:
@@ -690,9 +921,9 @@ def workflow_solana_generate_only(ctx, adapter, requirement, mode, max_iters=3):
         else:
             print("1. Repairing the current Anchor program...")
             candidate = adapter.repair_code(
-                current_code, "\n".join(list(ctx.feedback_constraints) + build_feedback)
+                current_code, "\n".join(list(ctx.feedback_constraints) + next_feedback)
             )
-        build_feedback = []
+        next_feedback = []
 
         print("2. Validating Anchor program structure...")
         if not adapter.is_valid_source(candidate):
@@ -718,12 +949,13 @@ def workflow_solana_generate_only(ctx, adapter, requirement, mode, max_iters=3):
         if build["status"] == "infra_error":
             last_reason = "anchor build could not run: " + "; ".join(build["messages"])
             print(f"   Anchor build INFRA ERROR: {'; '.join(build['messages'])}")
-            _write_result(False, last_reason, kani=_kani_skipped("anchor build did not run"))
+            kani = _kani_skipped("anchor build did not run")
+            _write_result(False, last_reason)
             return False
         if build["status"] != "passed":
             first = build["messages"][0].splitlines()[0] if build["messages"] else "no error output"
             last_reason = f"anchor build failed: {first}"
-            build_feedback = ["anchor build failed. Fix every compiler error below:"] + build["messages"]
+            next_feedback = ["anchor build failed. Fix every compiler error below:"] + build["messages"]
             print(f"   Anchor build FAILED ({len(build['messages'])} error(s)):")
             for message in build["messages"]:
                 print("      " + message.replace("\n", "\n      "))
@@ -744,17 +976,45 @@ def workflow_solana_generate_only(ctx, adapter, requirement, mode, max_iters=3):
             kani = _kani_skipped(f"kani not run in mode '{mode}'")
         ctx.checkpoint.save_stage("kani_result", kani)
 
-        print("5. Anchor test: not implemented (see SOLANA_VERIFICATION_ROADMAP.md).")
-        _write_result(
-            True,
-            f"anchor build passed; Kani {kani['status']}; anchor test pending",
-            kani=kani,
-        )
-        return True
+        if mode not in SOLANA_DYNAMIC_MODES:
+            print(f"5. Dynamic tests: skipped in mode {mode}.")
+            dynamic = _dynamic_skipped(f"dynamic tests not run in mode '{mode}'")
+            ctx.checkpoint.save_stage("litesvm_result", dynamic)
+            _write_result(True, f"anchor build passed; Kani {kani['status']}")
+            return True
 
-    _write_result(False, last_reason, kani=_kani_skipped(
-        "kani not run in mode '%s'" % mode if mode not in SOLANA_KANI_MODES
-        else "anchor build did not pass" if generation_valid
-        else "no structurally valid source"
-    ))
+        print("5. Dynamic tests (LiteSVM: functional + adversarial)...")
+        dynamic = _run_solana_dynamic(adapter, requirement=requirement, code=candidate,
+                                      build=build, workspace=ctx.workspace)
+        ctx.checkpoint.save_stage("litesvm_result", dynamic)
+        for message in dynamic["messages"]:
+            print(f"   {message}")
+        status = dynamic["status"]
+        if status == "passed":
+            print("   Dynamic tests PASSED")
+            _write_result(True, f"anchor build passed; LiteSVM functional and adversarial tests passed; "
+                                f"Kani {kani['status']}")
+            return True
+        if status == "failed":
+            functional = len((dynamic.get("functional") or {}).get("failed") or {})
+            breaches = len((dynamic.get("attacks") or {}).get("breaches") or {})
+            last_reason = (f"LiteSVM tests failed: {functional} functional failure(s), "
+                           f"{breaches} successful attack(s)")
+            next_feedback = ["LiteSVM tests found problems. Change the program (not the tests) "
+                             "so that each of these passes:"] + dynamic["feedback"]
+            print(f"   Dynamic tests FAILED: {functional} functional failure(s), {breaches} breach(es)")
+            for name in (dynamic.get("attacks") or {}).get("breaches") or {}:
+                print(f"      BREACH {name}")
+            _write_result(False, last_reason)
+            continue
+        # infra_error / unknown: repairing the program would not change the outcome.
+        last_reason = ("LiteSVM tests could not run: " + "; ".join(dynamic["messages"])
+                       if status == "infra_error" else
+                       "LiteSVM tests gave no verdict (the test writer could not produce working tests): "
+                       + "; ".join(dynamic["messages"]))
+        print(f"   Dynamic tests {status.upper()}: {last_reason}")
+        _write_result(False, last_reason)
+        return False
+
+    _write_result(False, last_reason)
     return False

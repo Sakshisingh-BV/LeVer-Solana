@@ -29,6 +29,27 @@ SOLANA_KEYGEN_CLI = os.getenv("SOLANA_KEYGEN_CLI", "solana-keygen")
 DEFAULT_ANCHOR_BUILD_TIMEOUT = 1200
 ANCHOR_BUILD_TIMEOUT_ENV = "ANCHOR_BUILD_TIMEOUT"
 
+# ── LiteSVM dynamic tests ────────────────────────────────────────────
+# Functional and adversarial tests run in-process with LiteSVM (`cargo test`);
+# no local validator is started.
+
+CARGO_CLI = os.getenv("CARGO_CLI", "cargo")
+
+# Wall-clock limit for one `cargo test` run, in seconds ($LITESVM_TEST_TIMEOUT).
+DEFAULT_LITESVM_TEST_TIMEOUT = 900
+LITESVM_TEST_TIMEOUT_ENV = "LITESVM_TEST_TIMEOUT"
+
+# Test dev-dependencies, as Anchor's own LiteSVM template pins them for the
+# Anchor version above (cli/src/rust_template.rs at tag v<ANCHOR_VERSION>).
+# Update them together with ANCHOR_VERSION.
+LITESVM_DEV_DEPENDENCIES = {
+    "litesvm": os.getenv("LITESVM_VERSION", "0.10.0"),
+    "solana-message": "3.0.1",
+    "solana-transaction": "3.0.2",
+    "solana-signer": "3.0.0",
+    "solana-keypair": "3.0.1",
+}
+
 # ── Test Keypairs (LOCAL-NET ONLY — never use on mainnet) ────────────
 # These are well-known devnet/localnet keypairs for testing.
 

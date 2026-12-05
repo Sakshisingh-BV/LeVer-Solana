@@ -59,6 +59,16 @@ class FakeAdapter:
                                   "program_id": "Prog1111", "messages": [], "artifacts": {}, "source": code}
         return True, ""
 
+    def generate_test_harness(self, code, properties, *, suite="functional", **kw):
+        return "#[test]\nfn functional_ok() {}\n" if suite == "functional" else "#[test]\nfn attack_sol_01_ok() {}\n"
+
+    def run_tests(self, workspace, *, suite, crate, body="", **kw):
+        """Every LiteSVM suite passes here; the dynamic stage has its own tests (test_litesvm_tests.py)."""
+        name = {"smoke": "lever_smoke_environment", "functional": "functional_ok", "attacks": "attack_sol_01_ok"}[suite]
+        return {"suite": suite, "infra_error": False, "compiled": True, "compile_errors": [], "tests": {name: "ok"},
+                "passed": 1, "failed": 0, "success": True, "failures": {}, "breaches": {}, "inconclusive": {},
+                "passed_tests": [name], "messages": [], "file": None}
+
     def generate_formal_spec(self, code, properties, **kw):
         self.spec_calls.append((code, list(properties)))
         if self.spec:

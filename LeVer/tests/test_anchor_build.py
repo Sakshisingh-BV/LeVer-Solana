@@ -162,6 +162,18 @@ class TestWorkspaceFiles(TempWorkspace):
         anchor_toml = Path(paths["anchor_toml"]).read_text(encoding="utf-8")
         self.assertIn(f'[programs.localnet]\nlever_counter = "{PROGRAM_ID}"', anchor_toml)
 
+    def test_litesvm_dev_dependencies_and_stale_tests_removed(self):
+        from core.solana_config import LITESVM_DEV_DEPENDENCIES
+        toml = ab.program_cargo_toml("p", CODE, "1.0.3", LITESVM_DEV_DEPENDENCIES)
+        self.assertIn('[dev-dependencies]\nlitesvm = "0.10.0"', toml)
+        self.assertIn('solana-keypair = "3.0.1"', toml)
+        stale = Path(self.project, "programs", "p", "tests", "lever_attacks.rs")
+        stale.parent.mkdir(parents=True)
+        stale.write_text("broken test from the last iteration", encoding="utf-8")
+        ab.write_anchor_workspace(self.project, "p", PROGRAM_ID, CODE, anchor_version="1.0.3",
+                                  cluster="localnet", wallet="w", dev_dependencies=LITESVM_DEV_DEPENDENCIES)
+        self.assertFalse(stale.parent.exists())  # anchor build would compile it while generating the IDL
+
     def test_lockfile_template_is_copied_once(self):
         template = os.path.join(self.workspace, "template.lock")
         Path(template).write_text("# lock v1", encoding="utf-8")
@@ -319,6 +331,17 @@ class ScriptedAdapter:
         self.spec_calls.append(code)
         return ""
 
+    def generate_test_harness(self, code, properties, *, suite="functional", **kw):
+        return "#[test]\nfn functional_ok() {}\n" if suite == "functional" else "#[test]\nfn attack_sol_01_ok() {}\n"
+
+    def run_tests(self, workspace, *, suite, crate, body="", **kw):
+        """Every LiteSVM suite passes here; the dynamic stage has its own tests (test_litesvm_tests.py)."""
+        name = {"smoke": "lever_smoke_environment", "functional": "functional_ok", "attacks": "attack_sol_01_ok"}[suite]
+        return {"suite": suite, "infra_error": False, "compiled": True, "compile_errors": [], "tests": {name: "ok"},
+                "passed": 1, "failed": 0, "success": True, "failures": {}, "breaches": {}, "inconclusive": {},
+                "passed_tests": [name], "messages": [], "file": None}
+
+
 
 class TestBuildWorkflow(TempWorkspace):
 
@@ -333,7 +356,8 @@ class TestBuildWorkflow(TempWorkspace):
         adapter = ScriptedAdapter([(True, [], False)])
         passed, result, _ = self.run_workflow(adapter)
         self.assertTrue(passed)
-        self.assertEqual(result["decision_policy"], "anchor_build")
+        self.assertEqual(result["decision_policy"], "anchor_build+litesvm")
+        self.assertEqual(result["verification"]["litesvm_tests"]["status"], "passed")
         build = result["verification"]["anchor_build"]
         self.assertEqual(build["status"], "passed")
         self.assertEqual(build["program_id"], PROGRAM_ID)
@@ -457,7 +481,9 @@ class TestApiMapping(TempWorkspace):
         parser = StageParser("solana")
         self.assertEqual(parser.stage_for("3. Anchor build (anchor build)..."), "Compile")
         self.assertEqual(parser.stage_for("4. Kani verification (mode: full)..."), "Formal checks")
-        self.assertEqual(parser.stage_for("5. Anchor test: not implemented"), "Report")
+        self.assertEqual(parser.stage_for("5. Dynamic tests (LiteSVM: functional + adversarial)..."),
+                         "Dynamic tests")
+        self.assertIsNone(parser.stage_for("5. Dynamic tests: skipped in mode lean_only."))
 
 
 if __name__ == "__main__":

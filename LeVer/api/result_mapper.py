@@ -369,8 +369,116 @@ def _program_source_path(build: Optional[Dict[str, Any]]) -> str:
     return f"programs/{name}/src/lib.rs"
 
 
+_PRELUDE_END = "// ── end of LeVer test prelude ──"
+_SUITE_LABEL = {"functional": "Functional tests (LiteSVM)", "attacks": "Adversarial tests (LiteSVM)"}
+_SUITE_STATUS = {"passed": "passed", "failed": "failed", "unknown": "unknown", "test_error": "unknown",
+                 "infra_error": "unknown"}
+_ATTACK_STATUS = {"passed": "passed", "breached": "failed", "inconclusive": "unknown", "untested": "unknown",
+                  "not_applicable": "skipped"}
+
+
+def _litesvm_test_files(ws: Path, dynamic: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """The LLM-written test files of the last iteration, without LeVer's prelude.
+
+    Paths start with ``simulation_env/`` like the other verification support files;
+    line numbers in test messages count from the start of the shown code.
+    """
+    crate = (dynamic or {}).get("crate")
+    if not crate:
+        return []
+    files = []
+    for suite in ("functional", "attacks"):
+        rel = f"simulation_env/programs/{crate}/tests/lever_{suite}.rs"
+        content = _read_text(ws / rel)
+        if content is None:
+            continue
+        if _PRELUDE_END in content:
+            content = content.split(_PRELUDE_END, 1)[1].lstrip("\n")
+        files.append({"path": rel, "language": "rust", "content": content})
+    return files
+
+
 class SolanaResultMapper(ResultMapper):
     NOT_IMPLEMENTED = "Not implemented yet — see SOLANA_VERIFICATION_ROADMAP.md."
+
+    # -- LiteSVM dynamic tests --------------------------------------------
+
+    @classmethod
+    def _dynamic_checks(cls, dynamic: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        if dynamic is None:
+            # Runs from before the LiteSVM stage.
+            return [_check("Dynamic tests", "skipped", cls.NOT_IMPLEMENTED)]
+        status = str(dynamic.get("status") or "unknown")
+        if status == "skipped":
+            return [_check("Dynamic tests (LiteSVM)", "skipped",
+                           f"Skipped: {dynamic.get('reason') or 'not run'}.")]
+        if status == "infra_error":
+            return [_check("Dynamic tests (LiteSVM)", "unknown",
+                           "Could not run: " + "; ".join(dynamic.get("messages") or []))]
+        checks = []
+        for suite in ("functional", "attacks"):
+            part = dynamic.get(suite) or {}
+            if not part:
+                continue
+            counts = (f"{len(part.get('passed') or [])} passed, {len(part.get('failed') or {})} failed"
+                      if suite == "functional" else
+                      f"{len(part.get('passed') or [])} attacks resisted, {len(part.get('breaches') or {})} succeeded")
+            if part.get("inconclusive"):
+                counts += f", {len(part['inconclusive'])} inconclusive (test could not set up its scenario)"
+            if part.get("status") == "test_error":
+                counts = "the generated tests never compiled, so nothing was checked"
+            checks.append(_check(_SUITE_LABEL[suite], _SUITE_STATUS.get(str(part.get("status")), "unknown"),
+                                 counts + "."))
+        from core.solana_property_selector import property_entries
+        names = {p["id"]: p.get("name", "") for p in property_entries(list(dynamic.get("properties") or {}))}
+        skipped = (dynamic.get("attacks") or {}).get("skipped_properties") or {}
+        for pid, verdict in sorted((dynamic.get("properties") or {}).items()):
+            detail = {
+                "passed": "Every attack on this property was rejected.",
+                "breached": "An attack succeeded: the program accepted it.",
+                "inconclusive": "The attack test could not set up its scenario; no verdict.",
+                "untested": "No attack test was written for this property.",
+                "not_applicable": f"Not applicable: {skipped.get(pid, 'the program has no such feature')}.",
+            }.get(verdict, f"Verdict '{verdict}'.")
+            checks.append(_check(f"Attack · {pid} ({names.get(pid) or pid})",
+                                 _ATTACK_STATUS.get(verdict, "unknown"), detail))
+        return checks
+
+    @staticmethod
+    def _dynamic_issues(dynamic: Optional[Dict[str, Any]], test_files: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        if not dynamic:
+            return []
+        from core.pipeline.litesvm_tests import attack_property
+        paths = {f["path"].rsplit("lever_", 1)[-1].split(".")[0]: f["path"] for f in test_files}
+        issues: List[Dict[str, Any]] = []
+        if dynamic.get("status") == "infra_error":
+            issues.append({"id": "litesvm-infra", "title": "LiteSVM tests did not run", "severity": "infrastructure",
+                           "description": "; ".join(dynamic.get("messages") or []) or "cargo test could not run.",
+                           "suggestion": "Run scripts/verify_solana_env.sh and check simulation_env/test_*.log."})
+            return issues
+        functional = dynamic.get("functional") or {}
+        attacks = dynamic.get("attacks") or {}
+        for name, message in (functional.get("failed") or {}).items():
+            issues.append({"id": f"functional-{name}", "title": f"Functional test failed: {name}",
+                           "severity": "functional", "description": message, "file": paths.get("functional")})
+        for name, message in (attacks.get("breaches") or {}).items():
+            pid = attack_property(name) or "Attack"
+            issues.append({"id": f"breach-{name}", "title": f"{pid}: attack succeeded ({name})",
+                           "severity": "attack", "description": message, "file": paths.get("attacks"),
+                           "suggestion": "The program accepted a transaction an attacker should not be able to "
+                                         "send; add the missing check."})
+        for label, part in (("functional", functional), ("attacks", attacks)):
+            for name, message in (part.get("inconclusive") or {}).items():
+                issues.append({"id": f"inconclusive-{name}", "title": f"Test gave no verdict: {name}",
+                               "severity": "test", "description": message, "file": paths.get(label),
+                               "suggestion": "The test failed while preparing its scenario; it proves nothing "
+                                             "either way."})
+            if part.get("status") == "test_error":
+                issues.append({"id": f"test-error-{label}", "title": f"{label} tests never compiled",
+                               "severity": "test",
+                               "description": "\n\n".join(part.get("compile_errors") or []) or "No compiler output.",
+                               "file": paths.get(label)})
+        return issues
 
     # -- anchor build ---------------------------------------------------
 
@@ -428,10 +536,14 @@ class SolanaResultMapper(ResultMapper):
         # Runs from before the build stage store the string "not_implemented" here.
         build = (result_json.get("verification") or {}).get("anchor_build")
         build = build if isinstance(build, dict) else None
+        dynamic = (result_json.get("verification") or {}).get("litesvm_tests")
+        dynamic = dynamic if isinstance(dynamic, dict) else None
 
         files = [{"path": _program_source_path(build), "language": "rust", "content": source}]
         if harness_src:
             files.append({"path": KANI_LIB_PATH, "language": "rust", "content": harness_src})
+        test_files = _litesvm_test_files(ws, dynamic)
+        files.extend(test_files)
 
         valid = bool(result_json.get("generation_valid"))
         checks = [
@@ -441,11 +553,12 @@ class SolanaResultMapper(ResultMapper):
             self._build_check(build),
         ]
         checks.extend(self._kani_checks(spec, kani, kani_raw))
-        checks.append(_check("Anchor tests (anchor test + local validator)", "skipped", self.NOT_IMPLEMENTED))
+        checks.extend(self._dynamic_checks(dynamic))
 
-        verification = self._verification(valid, kani, result_json, checks, build)
-        issues = self._build_issues(build, files[0]["path"]) + self._issues(kani, kani_raw)
-        summary = self._summary(spec, result_json, kani, kani_raw, valid, build)
+        verification = self._verification(valid, kani, result_json, checks, build, dynamic)
+        issues = (self._build_issues(build, files[0]["path"]) + self._dynamic_issues(dynamic, test_files)
+                  + self._issues(kani, kani_raw))
+        summary = self._summary(spec, result_json, kani, kani_raw, valid, build, dynamic)
         report = {
             "filename": f"lever-{spec.run_id}-report.json", "mimeType": "application/json",
             "content": json.dumps({
@@ -530,7 +643,7 @@ class SolanaResultMapper(ResultMapper):
         return checks
 
     @staticmethod
-    def _verification(valid, kani, result_json, checks, build=None) -> Dict[str, Any]:
+    def _verification(valid, kani, result_json, checks, build=None, dynamic=None) -> Dict[str, Any]:
         reason = result_json.get("reason") or ""
         if not result_json:
             return {"status": "unknown", "detail": "The pipeline exited before writing result.json.", "checks": checks}
@@ -543,13 +656,25 @@ class SolanaResultMapper(ResultMapper):
                         "detail": reason or "anchor build failed; see the compiler errors under Issues."}
             return {"status": "unknown", "checks": checks,
                     "detail": reason or "anchor build could not run, so the program was not compiled."}
+
+        # LiteSVM tests block the run (where they ran); Kani is reported on top.
+        dynamic_ran = dynamic is not None and dynamic.get("status") != "skipped"
+        dynamic_status = str((dynamic or {}).get("status") or "")
+        if dynamic_ran and dynamic_status == "failed":
+            return {"status": "failed", "checks": checks,
+                    "detail": reason or "LiteSVM tests failed; see the failed tests and attacks under Issues."}
+        if dynamic_ran and dynamic_status != "passed":
+            return {"status": "unknown", "checks": checks,
+                    "detail": reason or "LiteSVM tests gave no verdict."}
+        tested = ("functional tests passed and every attack was rejected (LiteSVM)" if dynamic_ran
+                  else f"LiteSVM tests skipped ({(dynamic or {}).get('reason') or 'not run'})")
+
         kani_skipped = kani is None or _kani_status(kani.get("status")) == "skipped"
         if kani_skipped:
             if built:
                 why = (kani or {}).get("reason") or "not run"
                 return {"status": "passed", "checks": checks,
-                        "detail": f"anchor build passed: the program compiles to a deployable .so. Kani skipped "
-                                  f"({why}); anchor test is not implemented yet."}
+                        "detail": f"anchor build passed; {tested}. Kani skipped ({why})."}
             return {"status": "skipped", "checks": checks,
                     "detail": "Anchor program generated and validated. Kani, anchor build and local-validator "
                               "tests were not executed."}
@@ -559,8 +684,7 @@ class SolanaResultMapper(ResultMapper):
                     "detail": f"Kani gave no verdict for some properties ({reason}). No property was "
                               "disproved (compile error, timeout or loop bound too small)."}
         status = _kani_status(kani.get("status"))
-        passed_detail = ("anchor build passed and all Kani harnesses verified. anchor test is not implemented yet."
-                         if built else
+        passed_detail = (f"anchor build passed; {tested}; all Kani harnesses verified." if built else
                          "All Kani harnesses verified. anchor build / anchor test are still pending (roadmap).")
         detail = {
             "passed": passed_detail,
@@ -639,7 +763,7 @@ class SolanaResultMapper(ResultMapper):
         return "\n".join(parts)
 
     @staticmethod
-    def _summary(spec, result_json, kani, kani_raw, valid, build=None) -> str:
+    def _summary(spec, result_json, kani, kani_raw, valid, build=None, dynamic=None) -> str:
         lines = [
             f"Target: Solana (Anchor) · mode {spec.cli_mode} · model {result_json.get('model') or spec.model or 'default'}",
             f"Generation: {'valid' if valid else 'invalid'} after {result_json.get('iterations', '?')}/"
@@ -664,7 +788,18 @@ class SolanaResultMapper(ResultMapper):
                 lines.append("Counterexamples: " + ", ".join(failed))
             if kani.get("unverified_surface"):
                 lines.append("Not covered: " + ", ".join(kani["unverified_surface"]))
-        lines.append("Anchor test: pending (roadmap).")
+        if dynamic is None or dynamic.get("status") == "skipped":
+            lines.append(f"LiteSVM tests: not run ({(dynamic or {}).get('reason') or 'no result'}).")
+        else:
+            functional = dynamic.get("functional") or {}
+            attacks = dynamic.get("attacks") or {}
+            lines.append(
+                f"LiteSVM tests: {str(dynamic.get('status')).upper()} · functional "
+                f"{len(functional.get('passed') or [])} passed / {len(functional.get('failed') or {})} failed · "
+                f"attacks {len(attacks.get('passed') or [])} rejected / {len(attacks.get('breaches') or {})} succeeded")
+            breached = [p for p, v in sorted((dynamic.get("properties") or {}).items()) if v == "breached"]
+            if breached:
+                lines.append("Breached properties: " + ", ".join(breached))
         lines.append(f"Workspace: {spec.workspace}")
         return "\n".join(lines)
 

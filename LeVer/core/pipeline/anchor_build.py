@@ -84,12 +84,15 @@ def _dependency(crate: str, version: str, features: List[str]) -> str:
     return f"{crate} = {{ {spec} }}"
 
 
-def program_cargo_toml(name: str, code: str, anchor_version: str) -> str:
+def program_cargo_toml(name: str, code: str, anchor_version: str,
+                       dev_dependencies: Optional[Dict[str, str]] = None) -> str:
     spl = uses_anchor_spl(code)
     idl_build = ['"anchor-lang/idl-build"'] + (['"anchor-spl/idl-build"'] if spl else [])
     deps = [_dependency("anchor-lang", anchor_version, anchor_lang_features(code))]
     if spl:
         deps.append(_dependency("anchor-spl", anchor_version, []))
+    dev = ["", "[dev-dependencies]"] + [f'{crate} = "{version}"' for crate, version in
+                                        (dev_dependencies or {}).items()] if dev_dependencies else []
     return "\n".join([
         "[package]",
         f'name = "{name.replace("_", "-")}"',
@@ -114,6 +117,7 @@ def program_cargo_toml(name: str, code: str, anchor_version: str) -> str:
         "",
         "[dependencies]",
         *deps,
+        *dev,
         "",
         "[lints.rust]",
         "unexpected_cfgs = { level = \"warn\", check-cfg = ['cfg(target_os, values(\"solana\"))'] }",
@@ -171,8 +175,14 @@ def _write_if_changed(path: str, content: str) -> None:
 def write_anchor_workspace(
     project_dir: str, name: str, program_id: str, code: str, *,
     anchor_version: str, cluster: str, wallet: str, lockfile_template: Optional[str] = None,
+    dev_dependencies: Optional[Dict[str, str]] = None,
 ) -> Dict[str, str]:
-    """Create or update the Anchor workspace in *project_dir*; returns the paths written."""
+    """Create or update the Anchor workspace in *project_dir*; returns the paths written.
+
+    The program's ``tests/`` folder is removed: ``anchor build`` compiles every
+    test target while generating the IDL, so a stale or broken LiteSVM test from
+    an earlier iteration would otherwise fail the program's own build.
+    """
     programs_root = os.path.join(project_dir, "programs")
     program_dir = os.path.join(programs_root, name)
     # A repair may rename the #[program] module; an old crate left behind would
@@ -189,8 +199,10 @@ def write_anchor_workspace(
     }
     _write_if_changed(paths["anchor_toml"], anchor_toml(name, program_id, cluster, wallet))
     _write_if_changed(paths["workspace_cargo_toml"], WORKSPACE_CARGO_TOML)
-    _write_if_changed(paths["program_cargo_toml"], program_cargo_toml(name, code, anchor_version))
+    _write_if_changed(paths["program_cargo_toml"],
+                      program_cargo_toml(name, code, anchor_version, dev_dependencies))
     _write_if_changed(paths["lib_rs"], code)
+    shutil.rmtree(os.path.join(program_dir, "tests"), ignore_errors=True)
 
     lock = os.path.join(project_dir, "Cargo.lock")
     if lockfile_template and os.path.isfile(lockfile_template) and not os.path.exists(lock):

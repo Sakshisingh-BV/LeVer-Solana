@@ -1,6 +1,6 @@
 # Solana Verification Roadmap
 
-Current state: `SolanaAdapter` has generate / repair / validate / `check_compilation` (anchor build) / Kani (`generate_formal_spec`, `verify_spec`, `extract_counterexample`). Stubs (`NotImplementedError`): `generate_test_harness`, `run_tests`. Helpers `kani_utils.py` (`parse_kani_output` partial) and `solana_utils.py` exist. Config in `core/solana_config.py`. Template workspace: `experiments/{exp_name}/{run_id}/simulation_env`.
+Current state: `SolanaAdapter` implements every stage: generate / repair / validate / `check_compilation` (anchor build) / Kani (`generate_formal_spec`, `verify_spec`, `extract_counterexample`) / LiteSVM tests (`generate_test_harness`, `run_tests`). Helpers `kani_utils.py` (`parse_kani_output` partial) and `solana_utils.py` exist. Config in `core/solana_config.py`. Template workspace: `experiments/{exp_name}/{run_id}/simulation_env`.
 
 Target loop (mirrors Solidity): generate → build → formal (Kani) → dynamic (Anchor tests) → counterexample → repair → repeat.
 
@@ -39,12 +39,16 @@ Windows: run the Solana/Anchor/Kani toolchain in **WSL2** (Anchor/Solana tooling
 - **Expected:** `VERIFICATION:- SUCCESSFUL` per harness; failure prints a failing check + trace.
 - **Deliverables:** harness generator, runner, parsed per-property results → mapper "Kani" check + issues.
 
-## Phase 4 – Dynamic testing (Anchor + local validator)
-- **What:** behavioural tests incl. attacker cases (missing signer, wrong owner, replayed init, overflow).
-- **How:** implement `generate_test_harness` (TS tests in `tests/`, accounts Alice/Bob/Mallory from `solana_config`) and `run_tests`; parse mocha output into `{success, passed, failed, details}`.
-- **Commands:** `anchor test` (spins up `solana-test-validator`), or `solana-test-validator --reset` + `anchor test --skip-local-validator`
-- **Expected:** `N passing`; failures list test names + program logs.
-- **Deliverables:** test generator, runner, timeout/cleanup of validator, mapper "Anchor tests" check.
+## Phase 4 – Dynamic testing with LiteSVM (implemented; no local validator)
+- Modes `no_lean` and `full` (like Solidity's Foundry stage); workflow step 5, after `anchor build` and Kani. Blocking: the run passes only if it passes.
+- Tests are Rust integration tests in `simulation_env/programs/<crate>/tests/`, run in-process with LiteSVM by `cargo test --test lever_<suite>` (`$LITESVM_TEST_TIMEOUT`, default 900 s). Dev-dependencies (litesvm 0.10.0 + solana-* 3.x) are the ones Anchor's own 1.0.3 LiteSVM template uses (`LITESVM_DEV_DEPENDENCIES` in `solana_config.py`).
+- Every file starts with LeVer's prelude (`core/pipeline/litesvm_tests.py`): `setup()` loads the built `.so` and funds Alice, Bob (honest) and Mallory, Sybil (attackers); helpers `setup_ok` / `expect_ok` / `expect_err` / `expect_rejected` / `breach_if` panic with fixed markers, which is how failures are classified.
+- `lever_smoke.rs` (LeVer's own test) runs first; if it fails the stage is `infra_error` (environment problem, not the LLM's).
+- **2a** `lever_functional.rs` — `AnchorTestWriter` writes `functional_*` tests from requirement + source + IDL. A failure goes to program repair.
+- **2b** `lever_attacks.rs` — `attack_sol_XX_*` tests for the properties `select_solana_attack_properties` picks (baseline SOL-01/02/04/07/08 + code signals; `$LEVER_SOLANA_ATTACK_PROPERTIES` pins). `LEVER_BREACH` = attack succeeded → program repair with the property's remediation and the attack code. Other failures are *inconclusive* (test could not set up its scenario).
+- Test problems never go to program repair: an unusable/non-compiling file or inconclusive tests go back to the test writer (`$LEVER_TEST_WRITER_RETRIES`, default 2). If tests still give no verdict the run ends `unknown`.
+- Output: `result.json["verification"]["litesvm_tests"]` (per-suite results, per-property `passed`/`breached`/`inconclusive`/`untested`/`not_applicable`), `simulation_env/test_<suite>.log`; UI stage `Dynamic tests`, checks per suite and per attacked property, one issue per failure/breach.
+- The program's `tests/` folder is deleted before every `anchor build`: the IDL step compiles test targets, so an old test must not break the program's build.
 
 ## Phase 5 – Counterexample handling + repair loop
 - **What:** turn Kani traces / failing tests into repair constraints.
@@ -70,5 +74,6 @@ Windows: run the Solana/Anchor/Kani toolchain in **WSL2** (Anchor/Solana tooling
 ## Risks
 - Kani can't execute Solana syscalls/CPI → verify extracted logic only; document unverified surface.
 - LLM-generated Anchor code often fails `anchor build` (version drift) → the AnchorCoder prompt names the anchor-lang version from ANCHOR_VERSION and lists the 1.x API forms.
-- `anchor test` is slow/flaky on cold start → per-run validator on a free port, hard timeouts.
+- LLM-written tests can be wrong → fixed prelude + markers separate breaches from broken tests; test problems go back to the test writer, never to program repair. A wrong *functional* expectation still reaches program repair (the repair prompt sees the test code).
+- LiteSVM is not a full validator (no RPC, no real clock/slots unless warped) → CPI targets other than built-in/SPL programs must be loaded explicitly; such properties may stay `untested`.
 - Windows tooling → use WSL2.

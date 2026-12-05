@@ -81,12 +81,12 @@ SOLANA_RULES: List[_StageRule] = COMMON_RULES + [
     (re.compile(r"^2\. Validating Anchor"), lambda m: "Validate"),
     (re.compile(r"^3\. Anchor build"), lambda m: "Compile"),
     (re.compile(r"^4\. Kani verification"), lambda m: "Formal checks"),
-    (re.compile(r"^5\. Anchor test"), lambda m: "Report"),
+    (re.compile(r"^5\. Dynamic tests \(LiteSVM"), lambda m: "Dynamic tests"),
 ]
 
 STAGE_RULES: Dict[str, List[_StageRule]] = {"solidity": SOLIDITY_RULES, "solana": SOLANA_RULES}
 
-_ERROR_HINTS = re.compile(r"FAILED|ERROR|Error:|Traceback|Exception", re.IGNORECASE)
+_ERROR_HINTS = re.compile(r"FAILED|ERROR|Error:|Traceback|Exception|BREACH", re.IGNORECASE)
 _WARN_HINTS = re.compile(r"SKIPPING|skipped|Warning|unavailable|not implemented|Retrying", re.IGNORECASE)
 
 
