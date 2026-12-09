@@ -247,6 +247,11 @@ class KaniHarnessWriter(BaseAgent):
         "13. Non-vacuity: right after each call the harness expects to SUCCEED, add\n"
         "   `kani::cover!(r.is_ok(), \"SOL-XX success path\");` for that call's result. Kani\n"
         "   then proves the success path is reachable. Never cover error paths.\n"
+        "14. Coverage: each property's harness must exercise EVERY instruction the property\n"
+        "   applies to, including create/initialize instructions (e.g. choose the instruction\n"
+        "   with kani::any() and dispatch to every handler). For each account whose address\n"
+        "   the program checks, also try a look-alike account (right owner and data, wrong\n"
+        "   key) and assert it is rejected.\n"
     )
 
     #: LLM attempts (first try + retries) before falling back to fail-closed scaffolds.
