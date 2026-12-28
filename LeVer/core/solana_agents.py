@@ -194,6 +194,28 @@ def validate_kani_harness(source: str, property_ids: List[str], *,
     return errors
 
 
+def coverage_gaps(program_code: str, harness_src: str) -> List[str]:
+    """Program instructions the Kani model leaves out or no harness calls (rule 14).
+
+    Uses the static check in core/pipeline/kani_fidelity.py. Only whole instructions
+    count here; a single missing check is a heuristic finding and is not retried.
+    Returns [] when the program cannot be parsed or the check fails.
+    """
+    try:
+        from core.pipeline.kani_fidelity import check_fidelity
+        report = check_fidelity(program_code or "", harness_src or "")
+    except Exception:
+        return []
+    if report.get("status") != "gaps":
+        return []
+    summary = report.get("summary") or {}
+    gaps = [f"instruction `{name}` is not in the model"
+            for name in summary.get("missing_instructions") or []]
+    gaps += [f"model function `{name}` is not called by any harness"
+             for name in summary.get("not_called_by_harness") or []]
+    return gaps
+
+
 class KaniHarnessWriter(BaseAgent):
     """LLM agent that writes a standalone Kani crate ``lib.rs`` for Solana properties.
 
@@ -252,6 +274,9 @@ class KaniHarnessWriter(BaseAgent):
         "   with kani::any() and dispatch to every handler). For each account whose address\n"
         "   the program checks, also try a look-alike account (right owner and data, wrong\n"
         "   key) and assert it is rejected.\n"
+        "15. Name each model function exactly like the program instruction it models\n"
+        "   (`pub fn deposit(...)` for the instruction `deposit`), and model EVERY instruction\n"
+        "   of the program, even ones no property seems to need.\n"
     )
 
     #: LLM attempts (first try + retries) before falling back to fail-closed scaffolds.
@@ -264,6 +289,8 @@ class KaniHarnessWriter(BaseAgent):
         self.last_used_fallback: bool = False
         #: Why the fallback was used (LLM error or validation problems), else empty.
         self.last_errors: List[str] = []
+        #: Coverage gaps left in the returned harness (missing / never-called instructions).
+        self.last_coverage_gaps: List[str] = []
 
     def write_kani_harness(self, program_code: str, properties: List[Any], *,
                            logic_module: Optional[str] = None,
@@ -279,6 +306,7 @@ class KaniHarnessWriter(BaseAgent):
 
         self.last_used_fallback = False
         self.last_errors = []
+        self.last_coverage_gaps = []
         ids = kani_property_ids(properties)
         if not ids:
             return ""
@@ -322,6 +350,10 @@ class KaniHarnessWriter(BaseAgent):
             )
         print("   KaniHarnessWriter is writing Kani harnesses...")
         prompt = user_prompt
+        # A valid harness whose model leaves out instructions: kept as the fallback
+        # while the remaining attempt asks for the missing ones (no extra LLM calls
+        # beyond MAX_ATTEMPTS; never replaced by scaffolds).
+        incomplete: Optional[tuple] = None
         for attempt in range(1, self.MAX_ATTEMPTS + 1):
             try:
                 source = self._query_llm(self.SYSTEM_PROMPT, prompt) or ""
@@ -330,7 +362,33 @@ class KaniHarnessWriter(BaseAgent):
                 source, errors = "", [f"LLM error: {e}"]
                 break  # infrastructure error: do not retry, fail closed
             if not errors:
-                return source if source.endswith("\n") else source + "\n"
+                source = source if source.endswith("\n") else source + "\n"
+                # Only for a plain-struct model: with a logic module the model is the
+                # program's own code. Not after a compile error: a coverage retry there
+                # could return a file that no longer compiles, with no retry left.
+                gaps = (coverage_gaps(program_code, source)
+                        if logic_module is None and not compiler_feedback else [])
+                if incomplete is not None and len(gaps) >= len(incomplete[1]):
+                    source, gaps = incomplete  # the retry did not cover more: keep the first
+                if gaps and incomplete is None and attempt < self.MAX_ATTEMPTS:
+                    incomplete = (source, gaps)
+                    print(f"   KaniHarnessWriter model is incomplete ({'; '.join(gaps)}); retrying "
+                          f"({attempt + 1}/{self.MAX_ATTEMPTS})...")
+                    prompt = (
+                        user_prompt
+                        + "\n[YOUR PREVIOUS lib.rs]\n" + source
+                        + "\n[PREVIOUS lib.rs IS INCOMPLETE - rule 14]\n"
+                        + "\n".join(f"- {g}" for g in gaps)
+                        + "\nReturn the complete lib.rs again with these instructions added. Name each\n"
+                          "model function exactly like the program instruction, copy every account check\n"
+                          "of that instruction, and dispatch to it from the harnesses it applies to. Keep\n"
+                          "everything else unchanged and the file compact.\n"
+                    )
+                    continue
+                self.last_coverage_gaps = gaps
+                return source
+            if incomplete is not None:
+                break  # the coverage retry was invalid: keep the earlier valid harness
             if attempt < self.MAX_ATTEMPTS:
                 print(f"   KaniHarnessWriter output rejected ({'; '.join(errors)}); retrying "
                       f"({attempt + 1}/{self.MAX_ATTEMPTS})...")
@@ -342,6 +400,10 @@ class KaniHarnessWriter(BaseAgent):
                       "helpers, no duplicated setup, minimal comments.\n"
                 )
 
+        if incomplete is not None:
+            print(f"   KaniHarnessWriter retry rejected ({'; '.join(errors)}); keeping the earlier harness.")
+            self.last_coverage_gaps = incomplete[1]
+            return incomplete[0]
         print(f"   KaniHarnessWriter output rejected ({'; '.join(errors)}); using fail-closed scaffolds.")
         self.last_used_fallback = True
         self.last_errors = errors

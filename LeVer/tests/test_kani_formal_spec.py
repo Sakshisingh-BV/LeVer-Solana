@@ -110,7 +110,7 @@ class TestValidOutput(unittest.TestCase):
         self.assertEqual(spec, MODEL_HARNESS)
         self.assertEqual(adapter.last_fidelity, "model")
         self.assertFalse(adapter.harness_writer.last_used_fallback)
-        llm.assert_called_once()
+        self.assertEqual(llm.call_count, 2)  # MODEL_HARNESS has no deposit fn: one coverage retry, first harness kept
         prompt = llm.call_args[0][1]
         self.assertIn("sol_07_arithmetic_overflow", prompt)
         self.assertIn("plain-struct model", prompt)
