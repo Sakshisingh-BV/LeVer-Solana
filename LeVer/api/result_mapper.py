@@ -358,6 +358,42 @@ def _harness_label(harness: str) -> str:
     return parts[2].replace("_", " ") if len(parts) == 3 and parts[0] == "sol" else name
 
 
+def _model_gaps(kani: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """The ``model_check`` section when it found gaps, else {}."""
+    mc = (kani or {}).get("model_check")
+    return mc if isinstance(mc, dict) and mc.get("status") == "gaps" else {}
+
+
+def _model_check_check(kani: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """UI check comparing the Kani model with the Anchor program (None for old runs)."""
+    mc = (kani or {}).get("model_check")
+    if not isinstance(mc, dict):
+        return None
+    name = "Kani · model vs program"
+    status = mc.get("status")
+    if status == "consistent":
+        return _check(name, "passed",
+                      f"All {mc.get('instructions')} instruction(s) of the program are in the Kani model, and all "
+                      f"{mc.get('checks_total')} checks the program writes (signer, owner, seeds, has_one, require!, "
+                      "checked arithmetic ...) appear in it.")
+    if status == "gaps":
+        total = mc.get("instructions") or 0
+        missing = mc.get("missing_instructions") or []
+        parts = [f"{total - len(missing)}/{total} instruction(s) are in the model; "
+                 f"{mc.get('checks_found')}/{mc.get('checks_total')} program checks found in them."]
+        if missing:
+            parts.append("Not in the model, so Kani never checked: " + ", ".join(missing) + ".")
+        if mc.get("not_called_by_harness"):
+            parts.append("In the model but called by no harness: " + ", ".join(mc["not_called_by_harness"]) + ".")
+        if mc.get("missing_checks"):
+            parts.append(f"{len(mc['missing_checks'])} program check(s) not found in the model (see issues).")
+        parts.append("Proven properties hold only for the parts of the program the model contains.")
+        return _check(name, "unknown", " ".join(parts))
+    if status == "not_checked":
+        return _check(name, "skipped", f"Not checked: {mc.get('reason') or 'no model'}.")
+    return _check(name, "unknown", f"The model check could not run: {mc.get('reason') or status}.")
+
+
 _BUILD_STATUS = {"passed": "passed", "failed": "failed", "infra_error": "unknown", "not_run": "skipped"}
 _BUILD_LOCATION = re.compile(r"-->\s*Target\.rs:(\d+)")
 
@@ -604,6 +640,9 @@ class SolanaResultMapper(ResultMapper):
                        f", {_count(kani_raw.get('failed_checks'))} failed.")
         if fidelity == "model":
             detail += " Harnesses check a plain-Rust model of the program, not the deployed Anchor code."
+        missing = _model_gaps(kani).get("missing_instructions") or []
+        if missing:
+            detail += f" The model leaves out {', '.join(missing)}, so those instructions were not checked."
         if _kani_no_verdict(kani):
             reason = "; ".join(_kani_run_messages(kani)) or "no failing check was reported"
             checks = [_check(name, "unknown",
@@ -636,6 +675,9 @@ class SolanaResultMapper(ResultMapper):
                 detail = f"Kani reported '{props[pid]}'."
             checks.append(_check(label, status, detail))
 
+        model_check = _model_check_check(kani)
+        if model_check:
+            checks.append(model_check)
         surface = kani.get("unverified_surface") or []
         if surface:
             checks.append(_check("Kani · not covered", "unknown",
@@ -686,6 +728,10 @@ class SolanaResultMapper(ResultMapper):
         status = _kani_status(kani.get("status"))
         passed_detail = (f"anchor build passed; {tested}; all Kani harnesses verified." if built else
                          "All Kani harnesses verified. anchor build / anchor test are still pending (roadmap).")
+        missing = _model_gaps(kani).get("missing_instructions") or []
+        if missing:
+            passed_detail += (f" Note: the Kani model leaves out {', '.join(missing)}; "
+                              "those instructions were not formally checked.")
         detail = {
             "passed": passed_detail,
             "failed": "Kani found counterexamples for at least one property. " + reason,
@@ -736,6 +782,24 @@ class SolanaResultMapper(ResultMapper):
             issues.append({"id": "kani-unverified", "title": "Properties without a Kani harness", "severity": "coverage",
                            "description": "Selected properties that Kani did not check: " + ", ".join(surface) + ".",
                            "suggestion": "Add Kani templates for these properties or verify them with anchor tests."})
+        gaps = _model_gaps(kani)
+        for name in gaps.get("missing_instructions") or []:
+            issues.append({"id": f"kani-model-missing-{name}", "title": f"Kani model leaves out `{name}`",
+                           "severity": "coverage", "file": KANI_LIB_PATH,
+                           "description": f"The program has the instruction `{name}`, but the plain-Rust model "
+                                          "that Kani checks has no function for it, so none of its checks were "
+                                          "verified.",
+                           "suggestion": "Re-run so the harness writer models every instruction (rule 14)."})
+        for name in gaps.get("not_called_by_harness") or []:
+            issues.append({"id": f"kani-model-uncalled-{name}", "title": f"No Kani harness calls `{name}`",
+                           "severity": "coverage", "file": KANI_LIB_PATH,
+                           "description": f"`{name}` is in the model, but no harness calls it, so it was not "
+                                          "verified."})
+        for i, item in enumerate(gaps.get("missing_checks") or []):
+            issues.append({"id": f"kani-model-gap-{i}", "title": "Program check not found in the Kani model",
+                           "severity": "coverage", "file": KANI_LIB_PATH, "description": item,
+                           "suggestion": "Possible gap found by a text comparison: check that the model "
+                                         "really enforces this."})
         if kani_raw.get("infra_error"):
             issues.append({"id": "kani-infra", "title": "Kani did not run", "severity": "infrastructure",
                            "description": "cargo kani reported an infrastructure error; no verdict was produced.",
@@ -788,6 +852,15 @@ class SolanaResultMapper(ResultMapper):
                 lines.append("Counterexamples: " + ", ".join(failed))
             if kani.get("unverified_surface"):
                 lines.append("Not covered: " + ", ".join(kani["unverified_surface"]))
+            mc = kani.get("model_check")
+            if isinstance(mc, dict) and mc.get("status") in ("consistent", "gaps"):
+                total = mc.get("instructions") or 0
+                missing = mc.get("missing_instructions") or []
+                line = (f"Model check: {total - len(missing)}/{total} instructions modelled · "
+                        f"{mc.get('checks_found')}/{mc.get('checks_total')} program checks found")
+                if missing:
+                    line += " · missing: " + ", ".join(missing)
+                lines.append(line)
         if dynamic is None or dynamic.get("status") == "skipped":
             lines.append(f"LiteSVM tests: not run ({(dynamic or {}).get('reason') or 'no result'}).")
         else:

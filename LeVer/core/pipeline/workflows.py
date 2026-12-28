@@ -539,6 +539,7 @@ def _run_solana_kani(ctx, adapter, code, mode, properties=DEFAULT_SOLANA_KANI_PR
         return _kani_skipped("no eligible properties")
 
     adapter.last_kani_result = None
+    final_spec = spec
     try:
         ok, messages = adapter.verify_spec(spec, ctx.workspace)
         messages = list(messages or [])
@@ -557,6 +558,7 @@ def _run_solana_kani(ctx, adapter, code, mode, properties=DEFAULT_SOLANA_KANI_PR
             try:
                 retry_spec = adapter.generate_formal_spec(code, properties, compiler_feedback=compile_error)
                 if retry_spec:
+                    final_spec = retry_spec
                     adapter.last_kani_result = None
                     ok, messages = adapter.verify_spec(retry_spec, ctx.workspace)
                     messages = list(messages or [])
@@ -583,6 +585,7 @@ def _run_solana_kani(ctx, adapter, code, mode, properties=DEFAULT_SOLANA_KANI_PR
         "messages": messages,
         "unverified_surface": list(UNVERIFIED_SURFACE),
     }
+    section["model_check"] = _kani_model_check(code, final_spec, fidelity, ctx.workspace)
     if fidelity == "scaffold":
         section["warning"] = _SCAFFOLD_WARNING
         GLOBAL_LOGGER.log_system("KANI_SCAFFOLD", _SCAFFOLD_WARNING)
@@ -598,6 +601,51 @@ def _run_solana_kani(ctx, adapter, code, mode, properties=DEFAULT_SOLANA_KANI_PR
     print(f"   Kani {status.upper()} (fidelity: {fidelity})")
     for m in messages:
         print(f"      {m}")
+    return section
+
+
+def _kani_model_check(code, spec, fidelity, workspace):
+    """Static check that the Kani model contains the program's instructions and checks.
+
+    Report only (see core/pipeline/kani_fidelity.py): it never changes the Kani
+    verdict or the repair feedback, because a gap is in the LLM's model, not in the
+    program. Never raises. The full report goes to kani_workspace/fidelity_report.json.
+    """
+    if fidelity == "scaffold":
+        return {"status": "not_checked", "reason": "scaffold harnesses (no model to compare)"}
+    try:
+        from core.pipeline.kani_fidelity import check_fidelity
+        report = check_fidelity(code or "", spec or "")
+    except Exception as exc:  # a bug in the checker must not break the Kani stage
+        GLOBAL_LOGGER.log_system("KANI_MODEL_CHECK_ERROR", f"{type(exc).__name__}: {exc}")
+        return {"status": "error", "reason": f"{type(exc).__name__}: {exc}"}
+    try:
+        path = os.path.join(workspace, "kani_workspace", "fidelity_report.json")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(report, f, indent=2)
+    except OSError:
+        pass
+    summary = report.get("summary") or {}
+    section = {"status": report.get("status", "error"), **summary}
+    if report.get("status") == "unparsed":
+        section["reason"] = report.get("reason", "")
+    GLOBAL_LOGGER.log_system("KANI_MODEL_CHECK", json.dumps(section))
+    if section["status"] == "consistent":
+        print(f"   Kani model check: all {summary.get('instructions')} instruction(s) and "
+              f"{summary.get('checks_total')} program check(s) found in the model")
+    elif section["status"] == "gaps":
+        print(f"   Kani model check: {summary.get('instructions', 0) - len(summary.get('missing_instructions') or [])}"
+              f"/{summary.get('instructions')} instruction(s) in the model; "
+              f"{summary.get('checks_found')}/{summary.get('checks_total')} program check(s) found")
+        for name in summary.get("missing_instructions") or []:
+            print(f"      MISSING INSTRUCTION {name}: Kani never checked it")
+        for name in summary.get("not_called_by_harness") or []:
+            print(f"      NOT CALLED {name}: no harness calls it")
+        for item in summary.get("missing_checks") or []:
+            print(f"      POSSIBLE GAP {item}")
+    else:
+        print(f"   Kani model check: {section['status']} ({section.get('reason', '')})")
     return section
 
 
